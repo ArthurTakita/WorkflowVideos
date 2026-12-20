@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Dados gerados pelos projetos locais (vídeos, thumbnails, exports)
+workspace/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

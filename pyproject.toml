@@ -1,0 +1,9 @@
+[project]
+name = "workflow-videos"
+version = "0.1.0"
+description = "Workflow local com IA em 2 fluxos para curadoria de trechos (A/B/C) e montagem de videoclipes"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

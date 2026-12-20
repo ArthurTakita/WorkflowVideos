@@ -1,0 +1,459 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WorkflowVideos — Curadoria A/B/C e Montagem Local</title>
+  <meta name="description" content="Workflow local com IA em 2 fluxos para selecionar trechos bons por imagem e onda de áudio (A/B/C) e montar videoclipes ou mini-vídeos." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+            <path d="M10 9l5 3-5 3V9z"></path>
+          </svg>
+        </span>
+        <div>
+          <h1>WorkflowVideos</h1>
+          <span class="brand-sub">Estúdio Local · 2 Fluxos</span>
+        </div>
+      </div>
+
+      <nav class="step-nav" aria-label="Etapas do workflow">
+        <button id="tab-flow1" class="step-tab active" data-tab="flow1" type="button">
+          <span class="step-num">1</span>
+          <span>Fluxo 1 · Analisar</span>
+        </button>
+        <button id="tab-curate" class="step-tab" data-tab="curate" type="button">
+          <span class="step-num">2</span>
+          <span>Curadoria A/B/C</span>
+          <span id="badge-curate-count" class="tab-count hidden">0</span>
+        </button>
+        <button id="tab-flow2" class="step-tab" data-tab="flow2" type="button">
+          <span class="step-num">3</span>
+          <span>Fluxo 2 · Montar</span>
+          <span id="badge-selected-count" class="tab-count accent hidden">0</span>
+        </button>
+      </nav>
+
+      <div class="system-pills" id="system-status-bar">
+        <span class="sys-item" id="sys-ffmpeg"><i class="dot"></i>FFmpeg</span>
+        <span class="sys-item" id="sys-gpu"><i class="dot"></i>GPU</span>
+        <span class="sys-item" id="sys-ollama"><i class="dot"></i>Ollama</span>
+      </div>
+    </header>
+
+    <!-- Main Layout -->
+    <div class="workspace-grid">
+      <!-- Left Sidebar: Projects -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <h2>Projetos</h2>
+          <button id="btn-new-project" class="btn btn-primary btn-sm" type="button">+ Novo vídeo</button>
+        </div>
+        <div id="project-list" class="project-list">
+          <div class="empty-hint">Nenhum vídeo carregado ainda.</div>
+        </div>
+      </aside>
+
+      <!-- Main Stage -->
+      <main class="main-stage">
+        <!-- Global Job Progress Banner -->
+        <section id="job-banner" class="job-banner hidden" aria-live="polite">
+          <div class="job-banner-top">
+            <div>
+              <strong id="job-stage">Processando...</strong>
+              <span id="job-message" class="muted"></span>
+            </div>
+            <span id="job-pct" class="mono">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="job-progress-fill" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </section>
+
+        <!-- Empty State (no project selected) -->
+        <section id="empty-state" class="empty-state">
+          <div class="empty-card">
+            <h2>Selecione um vídeo local para começar</h2>
+            <p class="muted">
+              Tudo roda localmente no seu PC sem subir seus vídeos para a nuvem.
+              No <strong>Fluxo 1</strong> analisamos imagem e ondas de áudio para gerar thumbnails e notas <strong>A / B / C</strong>.
+              No <strong>Fluxo 2</strong> montamos o videoclipe ou vários mini-vídeos apenas com os trechos escolhidos.
+            </p>
+            <div class="empty-actions">
+              <button id="btn-empty-new" class="btn btn-primary" type="button">Abrir vídeo do computador</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Project Content -->
+        <div id="project-workspace" class="hidden">
+          <!-- Compact Project Bar -->
+          <div class="project-bar">
+            <div class="project-bar-info">
+              <h2 id="active-project-name">Projeto</h2>
+              <div id="active-project-meta" class="meta-row mono"></div>
+            </div>
+            <div class="project-bar-actions">
+              <span id="cache-badge" class="tag-pill hidden" title="Sinais de áudio e imagem já extraídos em cache">Cache ativo</span>
+              <button id="btn-delete-project" class="btn btn-ghost btn-sm danger-text" type="button">Excluir projeto</button>
+            </div>
+          </div>
+
+          <!-- ==================== PANEL 1: FLOW 1 ==================== -->
+          <section id="panel-flow1" class="stage-panel">
+            <div class="panel-grid-2">
+              <div class="surface-box">
+                <div class="box-header">
+                  <h3>Configurar Fluxo 1 — Seleção de Trechos</h3>
+                  <p class="muted">Rode quantas vezes quiser: os sinais de áudio e imagem ficam em cache para reclassificar em segundos.</p>
+                </div>
+
+                <form id="flow1-form" class="form-stack">
+                  <div class="field">
+                    <label for="f1-style">Estilo do vídeo</label>
+                    <select id="f1-style" name="style">
+                      <option value="auto">Automático (Detectar estilo)</option>
+                      <option value="travel">Viagem &amp; Paisagens</option>
+                      <option value="vlog">Vlog &amp; Fala</option>
+                      <option value="gameplay">Gameplay</option>
+                      <option value="sports_action">Esportes &amp; Ação</option>
+                    </select>
+                    <small id="f1-style-desc" class="field-help">Analisa fala, movimento e dinâmica de áudio para escolher o perfil ideal.</small>
+                  </div>
+
+                  <div class="field">
+                    <label>Motor de classificação</label>
+                    <div class="radio-cards">
+                      <label class="radio-card">
+                        <input type="radio" name="mode" value="fast" checked />
+                        <div>
+                          <strong>Modo Rápido (Sinais locais)</strong>
+                          <span>Áudio + cortes + nitidez + movimento + rosto. Roda em segundos.</span>
+                        </div>
+                      </label>
+                      <label class="radio-card">
+                        <input type="radio" name="mode" value="ollama" id="radio-mode-ollama" />
+                        <div>
+                          <strong>IA Local (Ollama Vision)</strong>
+                          <span id="ollama-mode-hint">Usa sua RTX 3060 Ti para avaliar os frames de cada trecho.</span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div id="ollama-options" class="field-group hidden">
+                    <div class="field-row-2">
+                      <div class="field">
+                        <label for="f1-ollama-model">Modelo Ollama Vision</label>
+                        <select id="f1-ollama-model"></select>
+                      </div>
+                      <div class="field">
+                        <label for="f1-ollama-max">Máx. trechos na IA</label>
+                        <input id="f1-ollama-max" type="number" min="1" max="300" value="40" />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="f1-custom-instructions">Critério extra para a IA (opcional)</label>
+                      <input id="f1-custom-instructions" type="text" placeholder="Ex.: Priorize momentos com pessoas sorrindo, pôr do sol ou jogadas rápidas" />
+                    </div>
+                  </div>
+
+                  <details class="advanced-box">
+                    <summary>Ajustes finos de corte e limiares A / B / C</summary>
+                    <div class="advanced-grid">
+                      <div class="field">
+                        <label for="f1-min-sec">Duração mínima (s)</label>
+                        <input id="f1-min-sec" type="number" step="0.5" min="1" max="20" value="2.5" />
+                      </div>
+                      <div class="field">
+                        <label for="f1-max-sec">Duração máxima (s)</label>
+                        <input id="f1-max-sec" type="number" step="0.5" min="3" max="45" value="10" />
+                      </div>
+                      <div class="field">
+                        <label for="f1-sensitivity">Sensibilidade de cena (<span id="f1-sens-val">0.50</span>)</label>
+                        <input id="f1-sensitivity" type="range" min="0.1" max="1.0" step="0.05" value="0.5" />
+                      </div>
+                      <div class="field">
+                        <label for="f1-grade-a">Nota mínima A (<span id="f1-a-val">70</span>)</label>
+                        <input id="f1-grade-a" type="range" min="50" max="90" step="1" value="70" />
+                      </div>
+                      <div class="field">
+                        <label for="f1-grade-b">Nota mínima B (<span id="f1-b-val">45</span>)</label>
+                        <input id="f1-grade-b" type="range" min="20" max="75" step="1" value="45" />
+                      </div>
+                      <div class="field checkbox-inline">
+                        <label>
+                          <input id="f1-force-reextract" type="checkbox" />
+                          <span>Ignorar cache e re-extrair áudio/imagem do zero</span>
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+
+                  <div class="form-actions">
+                    <button id="btn-run-flow1" class="btn btn-primary btn-lg" type="submit">
+                      Executar Fluxo 1 — Analisar e Classificar
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              <!-- Right Summary Box -->
+              <div class="surface-box">
+                <div class="box-header">
+                  <h3>Resumo da última análise</h3>
+                </div>
+                <div id="flow1-summary" class="summary-content">
+                  <p class="muted">Ainda não analisado. Clique em <strong>Executar Fluxo 1</strong> para gerar thumbnails, timestamps e classificação A / B / C.</p>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== PANEL 2: CURATION ==================== -->
+          <section id="panel-curate" class="stage-panel hidden">
+            <div id="curate-empty" class="surface-box empty-inline">
+              <p class="muted">Execute o <strong>Fluxo 1</strong> primeiro para gerar os trechos classificados.</p>
+              <button id="btn-goto-flow1" class="btn btn-primary btn-sm" type="button">Ir para Fluxo 1</button>
+            </div>
+
+            <div id="curate-content" class="hidden">
+              <!-- Preview Player + Interactive Waveform -->
+              <div class="curate-top-grid">
+                <div class="player-box surface-box">
+                  <video id="video-player" controls preload="metadata"></video>
+                  <div class="player-footer">
+                    <div id="player-now-playing" class="mono muted">Clique em um trecho para dar preview exato</div>
+                    <div class="player-controls-mini">
+                      <label class="toggle-mini">
+                        <input id="chk-loop-segment" type="checkbox" checked />
+                        <span>Parar ao fim do trecho</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="waveform-box surface-box">
+                  <div class="waveform-header">
+                    <div>
+                      <h3>Onda de Áudio &amp; Mapa de Notas</h3>
+                      <span id="curate-style-banner" class="muted small"></span>
+                    </div>
+                    <div class="grade-legend">
+                      <span class="legend-item"><i class="swatch grade-a"></i>A (<b id="cnt-a">0</b>)</span>
+                      <span class="legend-item"><i class="swatch grade-b"></i>B (<b id="cnt-b">0</b>)</span>
+                      <span class="legend-item"><i class="swatch grade-c"></i>C (<b id="cnt-c">0</b>)</span>
+                    </div>
+                  </div>
+
+                  <div class="waveform-canvas-wrap">
+                    <canvas id="waveform-canvas" width="900" height="165"></canvas>
+                  </div>
+                  <div class="waveform-hint muted small">
+                    Clique em qualquer faixa na onda de áudio para reproduzir o trecho correspondente.
+                  </div>
+
+                  <!-- Quick Batch Selection -->
+                  <div class="batch-bar">
+                    <div class="filter-pills" role="group" aria-label="Filtrar por classificação">
+                      <button class="pill-btn active" data-filter="ALL" type="button">Todos</button>
+                      <button class="pill-btn" data-filter="A" type="button">Só A</button>
+                      <button class="pill-btn" data-filter="AB" type="button">A + B</button>
+                      <button class="pill-btn" data-filter="B" type="button">Só B</button>
+                      <button class="pill-btn" data-filter="C" type="button">Só C</button>
+                      <button class="pill-btn" data-filter="SELECTED" type="button">Selecionados</button>
+                    </div>
+                    <div class="quick-select-actions">
+                      <button id="btn-sel-a" class="btn btn-secondary btn-sm" type="button">Selecionar todos A</button>
+                      <button id="btn-sel-ab" class="btn btn-secondary btn-sm" type="button">Selecionar A + B</button>
+                      <button id="btn-sel-clear" class="btn btn-ghost btn-sm" type="button">Limpar seleção</button>
+                      <button id="btn-goto-flow2" class="btn btn-primary btn-sm" type="button">Avançar p/ Fluxo 2 →</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Segments Gallery -->
+              <div id="segments-grid" class="segments-grid"></div>
+            </div>
+          </section>
+
+          <!-- ==================== PANEL 3: FLOW 2 ==================== -->
+          <section id="panel-flow2" class="stage-panel hidden">
+            <div class="panel-grid-flow2">
+              <!-- Left: Selected Queue -->
+              <div class="surface-box">
+                <div class="box-header row-between">
+                  <div>
+                    <h3>Trechos Selecionados (<span id="f2-sel-count">0</span>)</h3>
+                    <p class="muted">Reordene os trechos ou ajuste início/fim antes de montar o vídeo.</p>
+                  </div>
+                  <div class="mono total-dur-pill">
+                    Total: <strong id="f2-total-dur">00:00</strong>
+                  </div>
+                </div>
+
+                <div id="selection-queue" class="selection-queue">
+                  <div class="empty-hint">Nenhum trecho selecionado. Volte à aba Curadoria e marque os trechos desejados.</div>
+                </div>
+              </div>
+
+              <!-- Right: Export Settings + Export History -->
+              <div class="flow2-right-col">
+                <div class="surface-box">
+                  <div class="box-header">
+                    <h3>Configurar Fluxo 2 — Corte e Montagem</h3>
+                  </div>
+                  <form id="flow2-form" class="form-stack">
+                    <div class="field">
+                      <label>Formato de saída</label>
+                      <div class="radio-cards">
+                        <label class="radio-card">
+                          <input type="radio" name="export_mode" value="montage" checked />
+                          <div>
+                            <strong>Videoclipe único</strong>
+                            <span>Corta e une todos os trechos na ordem da lista.</span>
+                          </div>
+                        </label>
+                        <label class="radio-card">
+                          <input type="radio" name="export_mode" value="clips" />
+                          <div>
+                            <strong>Vários mini-vídeos</strong>
+                            <span>Salva cada trecho escolhido como um arquivo separado.</span>
+                          </div>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div id="montage-options" class="field-row-2">
+                      <div class="field">
+                        <label for="f2-transition">Transição entre trechos</label>
+                        <select id="f2-transition">
+                          <option value="cut">Corte seco (rápido)</option>
+                          <option value="crossfade">Crossfade suave (vídeo + áudio)</option>
+                        </select>
+                      </div>
+                      <div class="field" id="crossfade-dur-wrap">
+                        <label for="f2-crossfade-sec">Duração crossfade (s)</label>
+                        <input id="f2-crossfade-sec" type="number" step="0.1" min="0.1" max="1.5" value="0.35" />
+                      </div>
+                    </div>
+
+                    <div class="field-row-2">
+                      <div class="field">
+                        <label for="f2-encoder">Codificador (FFmpeg)</label>
+                        <select id="f2-encoder">
+                          <option value="auto">Automático (NVENC RTX se disponível)</option>
+                          <option value="copy">Cópia direta ultrarrápida (sem re-encode)</option>
+                          <option value="nvenc">GPU NVIDIA (h264_nvenc)</option>
+                          <option value="cpu">CPU compatível (libx264)</option>
+                        </select>
+                      </div>
+                      <div class="field">
+                        <label for="f2-output-name">Nome base do arquivo</label>
+                        <input id="f2-output-name" type="text" placeholder="Ex.: viagem_highlights" />
+                      </div>
+                    </div>
+
+                    <div class="checkbox-stack">
+                      <label class="checkbox-row">
+                        <input id="f2-normalize-audio" type="checkbox" />
+                        <span>Normalizar volume do áudio (loudnorm -14 LUFS)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="f2-export-edl" type="checkbox" checked />
+                        <span>Gerar também timeline <code>.edl</code> (DaVinci Resolve / Premiere)</span>
+                      </label>
+                    </div>
+
+                    <div class="form-actions">
+                      <button id="btn-run-flow2" class="btn btn-primary btn-lg" type="submit">
+                        Executar Fluxo 2 — Gerar Vídeo
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <div class="surface-box">
+                  <div class="box-header">
+                    <h3>Exportações geradas</h3>
+                  </div>
+                  <div id="exports-history" class="exports-history">
+                    <div class="empty-hint">Nenhuma exportação gerada neste projeto ainda.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Modal: Add Local Video / Upload -->
+  <div id="modal-new-project" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title">Adicionar Vídeo ao Workflow</h3>
+        <button id="btn-close-modal" class="btn btn-ghost btn-sm" type="button" aria-label="Fechar">✕</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button class="modal-tab active" data-mtab="browse" type="button">Explorar PC (sem copiar)</button>
+        <button class="modal-tab" data-mtab="upload" type="button">Enviar arquivo (Upload)</button>
+      </div>
+
+      <!-- Tab: Local File Browser -->
+      <div id="mtab-browse" class="modal-body">
+        <div class="field">
+          <label for="input-local-path">Caminho do vídeo no computador</label>
+          <div class="input-with-btn">
+            <input id="input-local-path" type="text" placeholder="Ex.: D:\Videos\Viagem\clip01.mp4" />
+            <button id="btn-open-local-path" class="btn btn-primary" type="button">Carregar</button>
+          </div>
+          <small class="field-help">Lê o arquivo direto do disco sem duplicar gigabytes.</small>
+        </div>
+
+        <div class="browser-box">
+          <div id="fs-quick-paths" class="quick-paths"></div>
+          <div class="fs-pathbar">
+            <button id="btn-fs-up" class="btn btn-secondary btn-sm" type="button">↑ Subir</button>
+            <span id="fs-current-path" class="mono small"></span>
+          </div>
+          <div id="fs-entries" class="fs-entries"></div>
+        </div>
+      </div>
+
+      <!-- Tab: Upload -->
+      <div id="mtab-upload" class="modal-body hidden">
+        <form id="upload-form" class="form-stack">
+          <div class="field">
+            <label for="input-upload-name">Nome do projeto (opcional)</label>
+            <input id="input-upload-name" type="text" placeholder="Ex.: Viagem Praia" />
+          </div>
+          <div class="field">
+            <label for="input-upload-file">Arquivo de vídeo (.mp4, .mov, .mkv, .avi, .webm)</label>
+            <input id="input-upload-file" type="file" accept="video/*,.mkv,.mts,.m2ts" required />
+          </div>
+          <button id="btn-submit-upload" class="btn btn-primary" type="submit">Enviar e criar projeto</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

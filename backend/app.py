@@ -1,0 +1,529 @@
+from __future__ import annotations
+
+import mimetypes
+import os
+import platform
+import shutil
+import string
+import subprocess
+import threading
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from .config import (
+    FRONTEND_DIR,
+    UPLOADS_DIR,
+    VIDEO_EXTENSIONS,
+    WORKSPACE_DIR,
+    ensure_workspace_dirs,
+)
+from .ffmpeg_utils import check_nvenc_available, find_ffmpeg, find_ffprobe, probe_video
+from .flow1_pipeline import run_flow1
+from .flow2_exporter import run_flow2
+from .models import (
+    Flow1Config,
+    Flow2Request,
+    JobKind,
+    JobStatus,
+    ProjectCreateLocalRequest,
+    SegmentUpdatePayload,
+    SelectionPayload,
+)
+from .ollama_classifier import get_ollama_status
+from .presets import list_presets_payload
+from .storage import (
+    create_project,
+    delete_project,
+    exports_dir,
+    get_project,
+    list_projects,
+    load_analysis,
+    load_selection,
+    save_analysis,
+    save_selection,
+    thumbs_dir,
+    utc_now_iso,
+)
+
+ensure_workspace_dirs()
+
+app = FastAPI(
+    title="WorkflowVideos — CutFlow Studio",
+    version="0.1.0",
+    description="Workflow local com IA em 2 fluxos para curadoria de trechos (A/B/C) e montagem de videoclipes.",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_JOBS_LOCK = threading.RLock()
+_JOBS: dict[str, JobStatus] = {}
+
+
+def _create_job(project_id: str, kind: JobKind) -> JobStatus:
+    now = utc_now_iso()
+    job = JobStatus(
+        job_id=uuid.uuid4().hex[:12],
+        project_id=project_id,
+        kind=kind,
+        status="queued",
+        progress=0.0,
+        stage="Na fila",
+        message="Iniciando tarefa...",
+        created_at=now,
+        updated_at=now,
+    )
+    with _JOBS_LOCK:
+        _JOBS[job.job_id] = job
+    return job
+
+
+def _update_job(job_id: str, **fields: Any) -> None:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return
+        for k, v in fields.items():
+            setattr(job, k, v)
+        job.updated_at = utc_now_iso()
+
+
+def _launch_background_job(
+    project_id: str,
+    kind: JobKind,
+    target_fn: Callable[[Callable[[float, str, str], None]], dict[str, Any]],
+) -> JobStatus:
+    job = _create_job(project_id, kind)
+
+    def _runner() -> None:
+        _update_job(job.job_id, status="running", progress=0.02, stage="Iniciando")
+        try:
+            def _progress(pct: float, stage: str, msg: str) -> None:
+                _update_job(job.job_id, progress=pct, stage=stage, message=msg)
+
+            res = target_fn(_progress)
+            _update_job(
+                job.job_id,
+                status="completed",
+                progress=1.0,
+                stage="Concluído",
+                result=res,
+            )
+        except Exception as exc:
+            _update_job(
+                job.job_id,
+                status="failed",
+                stage="Erro",
+                message=str(exc),
+                error=str(exc),
+            )
+
+    t = threading.Thread(target=_runner, daemon=True)
+    t.start()
+    return job
+
+
+# ---------------------------------------------------------------------------
+# System & Local Filesystem Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/system/status")
+def system_status() -> dict[str, Any]:
+    ffmpeg_path = find_ffmpeg()
+    ffprobe_path = find_ffprobe()
+    nvenc = check_nvenc_available() if ffmpeg_path else False
+    ollama = get_ollama_status()
+    return {
+        "os": platform.system(),
+        "os_release": platform.release(),
+        "workspace_dir": str(WORKSPACE_DIR),
+        "ffmpeg_available": bool(ffmpeg_path and ffprobe_path),
+        "ffmpeg_path": ffmpeg_path,
+        "nvenc_available": nvenc,
+        "ollama": ollama,
+        "presets": list_presets_payload(),
+    }
+
+
+@app.get("/api/fs/browse")
+def browse_filesystem(path: str = "") -> dict[str, Any]:
+    """
+    Safe local file browser for selecting videos directly on disk without uploading/duplicating.
+    Supports Windows drive letters and standard user video directories.
+    """
+    is_win = platform.system().lower() == "windows"
+    home = Path.home()
+
+    quick_paths: list[dict[str, str]] = []
+    for label, candidate in [
+        ("Pasta do Usuário", home),
+        ("Vídeos", home / "Videos"),
+        ("Downloads", home / "Downloads"),
+        ("Área de Trabalho", home / "Desktop"),
+        ("Workspace", WORKSPACE_DIR),
+    ]:
+        if candidate.exists() and candidate.is_dir():
+            quick_paths.append({"label": label, "path": str(candidate)})
+
+    if is_win:
+        for letter in string.ascii_uppercase:
+            drive = Path(f"{letter}:\\")
+            if drive.exists():
+                quick_paths.append({"label": f"Disco ({letter}:)", "path": str(drive)})
+
+    if not path.strip():
+        default_dir = home / "Videos" if (home / "Videos").exists() else home
+        target = default_dir
+    else:
+        target = Path(path).expanduser()
+
+    if not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail=f"Pasta não encontrada: {target}")
+
+    parent = str(target.parent) if target.parent != target else ""
+    dirs: list[dict[str, Any]] = []
+    videos: list[dict[str, Any]] = []
+
+    try:
+        entries = list(target.iterdir())
+    except PermissionError:
+        raise HTTPException(status_code=403, detail=f"Sem permissão para ler a pasta: {target}")
+
+    for entry in entries:
+        try:
+            if entry.name.startswith("."):
+                continue
+            if entry.is_dir():
+                dirs.append({"name": entry.name, "path": str(entry)})
+            elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
+                videos.append(
+                    {
+                        "name": entry.name,
+                        "path": str(entry),
+                        "size_bytes": entry.stat().st_size,
+                    }
+                )
+        except OSError:
+            continue
+
+    dirs.sort(key=lambda d: d["name"].lower())
+    videos.sort(key=lambda f: f["name"].lower())
+
+    return {
+        "current_path": str(target.resolve()),
+        "parent_path": parent,
+        "quick_paths": quick_paths,
+        "directories": dirs[:200],
+        "videos": videos[:200],
+    }
+
+
+@app.post("/api/system/open-folder")
+def open_local_folder(payload: dict[str, str]) -> dict[str, Any]:
+    folder = Path(payload.get("path", ""))
+    if not folder.exists():
+        raise HTTPException(status_code=404, detail="Pasta não encontrada.")
+    target = folder if folder.is_dir() else folder.parent
+    try:
+        if platform.system().lower() == "windows":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif platform.system().lower() == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return {"ok": True, "path": str(target)}
+    except Exception as exc:
+        return {"ok": False, "path": str(target), "error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
+# Projects Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects")
+def api_list_projects() -> list[dict[str, Any]]:
+    return [p.model_dump() for p in list_projects()]
+
+
+@app.post("/api/projects/local")
+def api_create_local_project(req: ProjectCreateLocalRequest) -> dict[str, Any]:
+    raw_path = req.video_path.strip().strip('"').strip("'")
+    if not raw_path:
+        raise HTTPException(status_code=400, detail="Informe o caminho do arquivo de vídeo.")
+    try:
+        meta = probe_video(raw_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    rec = create_project(meta, name=req.name)
+    return rec.model_dump()
+
+
+@app.post("/api/projects/upload")
+async def api_upload_project(
+    file: UploadFile = File(...),
+    name: Optional[str] = Form(default=None),
+) -> dict[str, Any]:
+    ensure_workspace_dirs()
+    orig_name = file.filename or "video.mp4"
+    ext = Path(orig_name).suffix.lower() or ".mp4"
+    if ext not in VIDEO_EXTENSIONS:
+        raise HTTPException(status_code=400, detail=f"Extensão de vídeo não suportada: {ext}")
+
+    safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(orig_name).stem)[:48] or "video"
+    dest = UPLOADS_DIR / f"{safe_stem}_{uuid.uuid4().hex[:6]}{ext}"
+
+    with dest.open("wb") as out:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            out.write(chunk)
+
+    try:
+        meta = probe_video(dest)
+    except Exception as exc:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    rec = create_project(meta, name=name or Path(orig_name).stem)
+    return rec.model_dump()
+
+
+@app.get("/api/projects/{project_id}")
+def api_get_project(project_id: str) -> dict[str, Any]:
+    rec = get_project(project_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    analysis = load_analysis(project_id)
+    selection = load_selection(project_id)
+    return {
+        "project": rec.model_dump(),
+        "analysis": analysis.model_dump() if analysis else None,
+        "selection": selection.model_dump(),
+    }
+
+
+@app.delete("/api/projects/{project_id}")
+def api_delete_project(project_id: str) -> dict[str, Any]:
+    if not delete_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Media Streaming & Artifacts
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{project_id}/video")
+def stream_project_video(project_id: str, request: Request):
+    """Stream local video with HTTP Range support for instant browser scrubbing."""
+    rec = get_project(project_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    video_path = Path(rec.video.path)
+    if not video_path.exists():
+        raise HTTPException(status_code=404, detail="Vídeo original não encontrado no disco.")
+
+    file_size = video_path.stat().st_size
+    content_type = mimetypes.guess_type(str(video_path))[0] or "video/mp4"
+    range_header = request.headers.get("range")
+
+    if not range_header:
+        return FileResponse(str(video_path), media_type=content_type)
+
+    # Parse "bytes=start-end"
+    try:
+        unit, rng = range_header.strip().split("=", 1)
+        if unit != "bytes":
+            raise ValueError("Unsupported range unit")
+        start_s, end_s = rng.split("-", 1)
+        start = int(start_s) if start_s else 0
+        end = int(end_s) if end_s else min(start + 2 * 1024 * 1024 - 1, file_size - 1)
+        end = min(end, file_size - 1)
+        if start > end or start >= file_size:
+            raise ValueError("Invalid byte range")
+    except Exception:
+        return JSONResponse(status_code=416, content={"detail": "Range inválido"})
+
+    chunk_len = end - start + 1
+
+    def _iter_range():
+        with video_path.open("rb") as fh:
+            fh.seek(start)
+            remaining = chunk_len
+            while remaining > 0:
+                data = fh.read(min(65536, remaining))
+                if not data:
+                    break
+                remaining -= len(data)
+                yield data
+
+    headers = {
+        "Content-Range": f"bytes {start}-{end}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(chunk_len),
+    }
+    return StreamingResponse(_iter_range(), status_code=206, media_type=content_type, headers=headers)
+
+
+@app.get("/api/projects/{project_id}/thumbs/{filename}")
+def get_thumbnail(project_id: str, filename: str):
+    safe_name = Path(filename).name
+    target = thumbs_dir(project_id) / safe_name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Thumbnail não encontrada.")
+    return FileResponse(str(target), media_type="image/jpeg")
+
+
+@app.get("/api/projects/{project_id}/exports/{export_id}/{filename}")
+def get_export_artifact(project_id: str, export_id: str, filename: str):
+    safe_exp = Path(export_id).name
+    safe_name = Path(filename).name
+    target = exports_dir(project_id) / safe_exp / safe_name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Arquivo exportado não encontrado.")
+    media_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    return FileResponse(str(target), media_type=media_type, filename=safe_name)
+
+
+# ---------------------------------------------------------------------------
+# Flow 1, Curation & Flow 2 Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/projects/{project_id}/flow1")
+def api_start_flow1(project_id: str, config: Flow1Config) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
+        res = run_flow1(project_id=project_id, config=config, progress_cb=cb)
+        return {
+            "detected_style": res.detected_style,
+            "counts": res.counts,
+            "segment_count": len(res.segments),
+            "used_cached_signals": res.used_cached_signals,
+        }
+
+    job = _launch_background_job(project_id, "flow1", _work)
+    return job.model_dump()
+
+
+@app.patch("/api/projects/{project_id}/segments/{segment_id}")
+def api_update_segment(
+    project_id: str,
+    segment_id: str,
+    payload: SegmentUpdatePayload,
+) -> dict[str, Any]:
+    analysis = load_analysis(project_id)
+    if not analysis:
+        raise HTTPException(status_code=404, detail="Análise do Fluxo 1 ainda não foi executada.")
+
+    target = next((s for s in analysis.segments if s.id == segment_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Trecho não encontrado.")
+
+    if payload.grade is not None:
+        target.grade = payload.grade
+        target.user_modified = True
+    if payload.start is not None:
+        target.start = round(max(0.0, payload.start), 3)
+        target.user_modified = True
+    if payload.end is not None:
+        target.end = round(max(target.start + 0.3, payload.end), 3)
+        target.user_modified = True
+    if payload.reason is not None:
+        target.reason = payload.reason.strip()
+        target.user_modified = True
+
+    target.duration = round(max(0.3, target.end - target.start), 3)
+    analysis.counts = {
+        "A": sum(1 for s in analysis.segments if s.grade == "A"),
+        "B": sum(1 for s in analysis.segments if s.grade == "B"),
+        "C": sum(1 for s in analysis.segments if s.grade == "C"),
+    }
+    save_analysis(project_id, analysis)
+
+    # Keep selection synchronized if this segment is currently selected
+    sel = load_selection(project_id)
+    changed = False
+    for it in sel.items:
+        if it.segment_id == segment_id:
+            it.start = target.start
+            it.end = target.end
+            it.grade = target.grade
+            changed = True
+    if changed:
+        save_selection(project_id, sel)
+
+    return {"segment": target.model_dump(), "counts": analysis.counts}
+
+
+@app.put("/api/projects/{project_id}/selection")
+def api_save_selection(project_id: str, payload: SelectionPayload) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    saved = save_selection(project_id, payload)
+    return saved.model_dump()
+
+
+@app.post("/api/projects/{project_id}/flow2")
+def api_start_flow2(project_id: str, req: Flow2Request) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    items = req.items if req.items is not None else load_selection(project_id).items
+    if not items:
+        raise HTTPException(
+            status_code=400,
+            detail="Nenhum trecho selecionado. Marque ao menos um trecho antes de rodar o Fluxo 2.",
+        )
+
+    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
+        rec = run_flow2(project_id=project_id, req=req, progress_cb=cb)
+        return rec.model_dump()
+
+    job = _launch_background_job(project_id, "flow2", _work)
+    return job.model_dump()
+
+
+@app.get("/api/jobs/{job_id}")
+def api_get_job(job_id: str) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+    return job.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Static Frontend Serving
+# ---------------------------------------------------------------------------
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index():
+    index_path = FRONTEND_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="Frontend não encontrado.")
+    return FileResponse(str(index_path), media_type="text/html")

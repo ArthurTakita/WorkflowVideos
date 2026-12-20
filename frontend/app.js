@@ -1,0 +1,1066 @@
+(() => {
+  "use strict";
+
+  const state = {
+    system: null,
+    projects: [],
+    activeProjectId: null,
+    activeProject: null,
+    analysis: null,
+    selection: [], // [{segment_id, start, end, grade, note}]
+    activeTab: "flow1",
+    gradeFilter: "ALL",
+    playingSegment: null,
+    activeJobId: null,
+    fsCurrentPath: "",
+    fsParentPath: "",
+  };
+
+  // ---------- Utilities ----------
+  const $ = (id) => document.getElementById(id);
+
+  function fmtTime(sec) {
+    const s = Math.max(0, Number(sec) || 0);
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = Math.floor(s % 60);
+    const tenths = Math.floor((s - Math.floor(s)) * 10);
+    if (h > 0) {
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+    }
+    return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}.${tenths}`;
+  }
+
+  function fmtBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let v = bytes;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return `${v.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
+  }
+
+  function toast(msg, kind = "info") {
+    const el = document.createElement("div");
+    el.className = `toast ${kind}`;
+    el.textContent = msg;
+    $("toast-container").appendChild(el);
+    setTimeout(() => el.remove(), 4200);
+  }
+
+  async function api(url, options = {}) {
+    const resp = await fetch(url, options);
+    if (!resp.ok) {
+      let detail = `Erro HTTP ${resp.status}`;
+      try {
+        const data = await resp.json();
+        if (data.detail) detail = data.detail;
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    return resp.json();
+  }
+
+  function styleLabel(styleId) {
+    const found = state.system?.presets?.find((p) => p.id === styleId);
+    return found ? found.label : styleId || "—";
+  }
+
+  // ---------- System Status ----------
+  async function loadSystemStatus() {
+    try {
+      state.system = await api("/api/system/status");
+      const ff = $("sys-ffmpeg");
+      ff.className = `sys-item ${state.system.ffmpeg_available ? "ok" : "err"}`;
+      ff.innerHTML = `<i class="dot"></i>${state.system.ffmpeg_available ? "FFmpeg OK" : "Sem FFmpeg"}`;
+
+      const gpu = $("sys-gpu");
+      gpu.className = `sys-item ${state.system.nvenc_available ? "ok" : "warn"}`;
+      gpu.innerHTML = `<i class="dot"></i>${state.system.nvenc_available ? "NVENC GPU" : "CPU x264"}`;
+
+      const ol = $("sys-ollama");
+      const olInfo = state.system.ollama;
+      if (olInfo.available && olInfo.vision_models.length > 0) {
+        ol.className = "sys-item ok";
+        ol.innerHTML = `<i class="dot"></i>Ollama (${olInfo.vision_models.length} visão)`;
+      } else if (olInfo.available) {
+        ol.className = "sys-item warn";
+        ol.innerHTML = `<i class="dot"></i>Ollama (sem visão)`;
+      } else {
+        ol.className = "sys-item";
+        ol.innerHTML = `<i class="dot"></i>Ollama offline`;
+      }
+
+      // Populate Ollama model dropdown
+      const modelSel = $("f1-ollama-model");
+      modelSel.innerHTML = "";
+      const list = olInfo.vision_models.length ? olInfo.vision_models : olInfo.models;
+      if (list.length) {
+        list.forEach((m) => {
+          const opt = document.createElement("option");
+          opt.value = m;
+          opt.textContent = m;
+          if (m === olInfo.recommended_model) opt.selected = true;
+          modelSel.appendChild(opt);
+        });
+        $("ollama-mode-hint").textContent = `Pronto! Modelo detectado: ${olInfo.recommended_model}`;
+      } else {
+        const opt = document.createElement("option");
+        opt.value = olInfo.recommended_model;
+        opt.textContent = `${olInfo.recommended_model} (instale via: ollama pull ${olInfo.recommended_model})`;
+        modelSel.appendChild(opt);
+        $("ollama-mode-hint").textContent = olInfo.available
+          ? `Ollama rodando, mas falta um modelo de visão (ex.: ollama pull ${olInfo.recommended_model}).`
+          : `Ollama não detectado em ${olInfo.base_url}. O Modo Rápido funciona normalmente.`;
+      }
+    } catch (err) {
+      toast(`Falha ao verificar sistema: ${err.message}`, "error");
+    }
+  }
+
+  // ---------- Projects ----------
+  async function loadProjects(selectId = null) {
+    state.projects = await api("/api/projects");
+    renderProjectList();
+
+    const targetId = selectId || state.activeProjectId || (state.projects[0]?.id ?? null);
+    if (targetId && state.projects.some((p) => p.id === targetId)) {
+      await openProject(targetId);
+    } else {
+      state.activeProjectId = null;
+      state.activeProject = null;
+      state.analysis = null;
+      state.selection = [];
+      $("empty-state").classList.remove("hidden");
+      $("project-workspace").classList.add("hidden");
+    }
+  }
+
+  function renderProjectList() {
+    const container = $("project-list");
+    container.innerHTML = "";
+    if (!state.projects.length) {
+      container.innerHTML = `<div class="empty-hint">Nenhum vídeo carregado ainda.</div>`;
+      return;
+    }
+
+    state.projects.forEach((proj) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `project-item ${proj.id === state.activeProjectId ? "active" : ""}`;
+      const gc = proj.grade_counts || { A: 0, B: 0, C: 0 };
+      const gradesHtml = proj.has_analysis
+        ? `<div class="project-item-grades">
+             <span style="color:var(--grade-a)">A:${gc.A || 0}</span>
+             <span style="color:var(--grade-b)">B:${gc.B || 0}</span>
+             <span style="color:var(--grade-c)">C:${gc.C || 0}</span>
+             <span class="muted" style="margin-left:auto">${proj.selected_count || 0} sel.</span>
+           </div>`
+        : `<div class="project-item-grades"><span class="muted">Aguardando Fluxo 1</span></div>`;
+
+      btn.innerHTML = `
+        <div class="project-item-title">${escapeHtml(proj.name)}</div>
+        <div class="project-item-meta">
+          <span>${fmtTime(proj.video.duration)} · ${proj.video.width}x${proj.video.height}</span>
+          <span>${proj.detected_style ? styleLabel(proj.detected_style).split(" ")[0] : ""}</span>
+        </div>
+        ${gradesHtml}
+      `;
+      btn.addEventListener("click", () => openProject(proj.id));
+      container.appendChild(btn);
+    });
+  }
+
+  async function openProject(projectId) {
+    const data = await api(`/api/projects/${projectId}`);
+    state.activeProjectId = projectId;
+    state.activeProject = data.project;
+    state.analysis = data.analysis;
+    state.selection = data.selection?.items || [];
+    state.playingSegment = null;
+
+    $("empty-state").classList.add("hidden");
+    $("project-workspace").classList.remove("hidden");
+    renderProjectList();
+    renderActiveProject();
+  }
+
+  function renderActiveProject() {
+    const p = state.activeProject;
+    if (!p) return;
+
+    $("active-project-name").textContent = p.name;
+    $("active-project-meta").textContent =
+      `${p.video.filename} · ${fmtTime(p.video.duration)} · ${p.video.width}x${p.video.height} @ ${p.video.fps}fps · ${fmtBytes(p.video.file_size_bytes)}`;
+
+    $("cache-badge").classList.toggle("hidden", !p.has_signals_cache);
+    $("f2-output-name").placeholder = `${p.name.toLowerCase().replace(/[^a-z0-9]+/g, "_")}`;
+
+    // Bind video player source only when changed
+    const player = $("video-player");
+    const desiredSrc = `/api/projects/${p.id}/video`;
+    if (player.getAttribute("src") !== desiredSrc) {
+      player.setAttribute("src", desiredSrc);
+      player.load();
+    }
+
+    updateNavBadges();
+    renderFlow1Summary();
+    renderCuratePanel();
+    renderFlow2Panel();
+  }
+
+  function updateNavBadges() {
+    const segCount = state.analysis?.segments?.length || 0;
+    const bCurate = $("badge-curate-count");
+    bCurate.textContent = String(segCount);
+    bCurate.classList.toggle("hidden", segCount === 0);
+
+    const selCount = state.selection.length;
+    const bSel = $("badge-selected-count");
+    bSel.textContent = String(selCount);
+    bSel.classList.toggle("hidden", selCount === 0);
+  }
+
+  function switchTab(tabName) {
+    state.activeTab = tabName;
+    document.querySelectorAll(".step-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.tab === tabName);
+    });
+    $("panel-flow1").classList.toggle("hidden", tabName !== "flow1");
+    $("panel-curate").classList.toggle("hidden", tabName !== "curate");
+    $("panel-flow2").classList.toggle("hidden", tabName !== "flow2");
+
+    if (tabName === "curate") {
+      requestAnimationFrame(() => drawWaveform());
+    }
+  }
+
+  // ---------- Flow 1 ----------
+  function renderFlow1Summary() {
+    const box = $("flow1-summary");
+    const a = state.analysis;
+    if (!a) {
+      box.innerHTML = `<p class="muted">Ainda não analisado. Clique em <strong>Executar Fluxo 1</strong> para gerar thumbnails, timestamps e classificação A / B / C.</p>`;
+      return;
+    }
+
+    const aiCount = a.segments.filter((s) => s.ai_used).length;
+    box.innerHTML = `
+      <div class="stat-row">
+        <div class="stat-box a"><span class="val">${a.counts.A || 0}</span><span class="lbl">Nota A</span></div>
+        <div class="stat-box b"><span class="val">${a.counts.B || 0}</span><span class="lbl">Nota B</span></div>
+        <div class="stat-box c"><span class="val">${a.counts.C || 0}</span><span class="lbl">Nota C</span></div>
+      </div>
+      <div class="small">
+        <strong>Estilo aplicado:</strong> ${escapeHtml(styleLabel(a.detected_style))}<br/>
+        <span class="muted">${escapeHtml(a.style_detection_reason)}</span>
+      </div>
+      <div class="small muted">
+        Total: <strong>${a.segments.length}</strong> trechos ·
+        ${a.used_cached_signals ? "Reutilizou cache de áudio/imagem" : "Extração completa salva em cache"} ·
+        ${aiCount > 0 ? `${aiCount} refinados com Ollama` : "Modo rápido (sinais)"}
+      </div>
+      <button id="btn-open-curate-from-summary" class="btn btn-secondary" type="button">
+        Abrir Galeria de Curadoria (${a.segments.length} trechos) →
+      </button>
+    `;
+    $("btn-open-curate-from-summary").addEventListener("click", () => switchTab("curate"));
+  }
+
+  async function submitFlow1(e) {
+    e.preventDefault();
+    if (!state.activeProjectId) return;
+
+    const mode = document.querySelector('input[name="mode"]:checked')?.value || "fast";
+    const payload = {
+      style: $("f1-style").value,
+      mode,
+      ollama_model: mode === "ollama" ? $("f1-ollama-model").value : null,
+      custom_instructions: $("f1-custom-instructions").value.trim(),
+      min_segment_sec: parseFloat($("f1-min-sec").value) || 2.5,
+      max_segment_sec: parseFloat($("f1-max-sec").value) || 10.0,
+      scene_sensitivity: parseFloat($("f1-sensitivity").value) || 0.5,
+      grade_a_threshold: parseFloat($("f1-grade-a").value) || 70,
+      grade_b_threshold: parseFloat($("f1-grade-b").value) || 45,
+      force_reextract: $("f1-force-reextract").checked,
+      ollama_max_segments: parseInt($("f1-ollama-max").value, 10) || 40,
+    };
+
+    try {
+      $("btn-run-flow1").disabled = true;
+      const job = await api(`/api/projects/${state.activeProjectId}/flow1`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await pollJob(job.job_id, async () => {
+        await loadProjects(state.activeProjectId);
+        toast("Fluxo 1 concluído! Trechos classificados em A / B / C.", "ok");
+        switchTab("curate");
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-run-flow1").disabled = false;
+    }
+  }
+
+  // ---------- Curate Panel (Waveform + Player + Gallery) ----------
+  function isSegmentSelected(segId) {
+    return state.selection.some((it) => it.segment_id === segId);
+  }
+
+  async function persistSelection() {
+    if (!state.activeProjectId) return;
+    updateNavBadges();
+    renderFlow2Panel();
+    try {
+      await api(`/api/projects/${state.activeProjectId}/selection`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: state.selection }),
+      });
+      // Sync sidebar count quietly
+      const proj = state.projects.find((p) => p.id === state.activeProjectId);
+      if (proj) {
+        proj.selected_count = state.selection.length;
+        renderProjectList();
+      }
+    } catch (err) {
+      toast(`Erro ao salvar seleção: ${err.message}`, "error");
+    }
+  }
+
+  function renderCuratePanel() {
+    const a = state.analysis;
+    if (!a || !a.segments.length) {
+      $("curate-empty").classList.remove("hidden");
+      $("curate-content").classList.add("hidden");
+      return;
+    }
+    $("curate-empty").classList.add("hidden");
+    $("curate-content").classList.remove("hidden");
+
+    $("cnt-a").textContent = String(a.counts.A || 0);
+    $("cnt-b").textContent = String(a.counts.B || 0);
+    $("cnt-c").textContent = String(a.counts.C || 0);
+    $("curate-style-banner").textContent = `${styleLabel(a.detected_style)} — ${a.style_detection_reason}`;
+
+    drawWaveform();
+    renderSegmentsGrid();
+  }
+
+  function drawWaveform() {
+    const canvas = $("waveform-canvas");
+    if (!canvas || !state.analysis) return;
+
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0) return;
+
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const W = rect.width;
+    const H = rect.height;
+
+    ctx.clearRect(0, 0, W, H);
+
+    const duration = Math.max(state.analysis.waveform_duration || state.activeProject?.video?.duration || 1, 0.1);
+    const segs = state.analysis.segments || [];
+
+    // 1. Background bands colored by A/B/C grade
+    const bandColors = {
+      A: "rgba(16, 185, 129, 0.22)",
+      B: "rgba(245, 158, 11, 0.18)",
+      C: "rgba(100, 116, 139, 0.12)",
+    };
+    const topColors = {
+      A: "#10b981",
+      B: "#f59e0b",
+      C: "#64748b",
+    };
+
+    segs.forEach((seg) => {
+      const x1 = (seg.start / duration) * W;
+      const x2 = (seg.end / duration) * W;
+      const bw = Math.max(1.5, x2 - x1);
+
+      ctx.fillStyle = bandColors[seg.grade] || bandColors.C;
+      ctx.fillRect(x1, 14, bw, H - 22);
+
+      // Grade ribbon on top
+      ctx.fillStyle = topColors[seg.grade] || topColors.C;
+      ctx.fillRect(x1, 0, bw, isSegmentSelected(seg.id) ? 6 : 3);
+
+      // Divider
+      ctx.fillStyle = "rgba(255,255,255,0.08)";
+      ctx.fillRect(x1, 0, 1, H);
+    });
+
+    // 2. Waveform bars
+    const wf = state.analysis.waveform || [];
+    if (wf.length) {
+      const midY = 14 + (H - 22) / 2;
+      const maxAmp = (H - 36) / 2;
+      const step = W / wf.length;
+
+      ctx.fillStyle = "rgba(241, 244, 248, 0.72)";
+      for (let i = 0; i < wf.length; i++) {
+        const amp = Math.max(1.5, wf[i] * maxAmp);
+        const x = i * step;
+        ctx.fillRect(x, midY - amp, Math.max(1, step - 0.6), amp * 2);
+      }
+    }
+
+    // 3. Playhead indicator
+    const player = $("video-player");
+    if (player && !Number.isNaN(player.currentTime) && duration > 0) {
+      const px = (player.currentTime / duration) * W;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(px - 1, 0, 2, H);
+    }
+  }
+
+  function playSegment(seg) {
+    const player = $("video-player");
+    state.playingSegment = seg;
+    player.currentTime = seg.start;
+    player.play().catch(() => {});
+    $("player-now-playing").textContent =
+      `Reproduzindo ${seg.id} [Nota ${seg.grade}] · ${fmtTime(seg.start)} → ${fmtTime(seg.end)}`;
+
+    document.querySelectorAll(".seg-card").forEach((el) => {
+      el.classList.toggle("playing", el.dataset.segId === seg.id);
+    });
+    drawWaveform();
+  }
+
+  function filteredSegments() {
+    const segs = state.analysis?.segments || [];
+    switch (state.gradeFilter) {
+      case "A":
+        return segs.filter((s) => s.grade === "A");
+      case "B":
+        return segs.filter((s) => s.grade === "B");
+      case "C":
+        return segs.filter((s) => s.grade === "C");
+      case "AB":
+        return segs.filter((s) => s.grade === "A" || s.grade === "B");
+      case "SELECTED":
+        return segs.filter((s) => isSegmentSelected(s.id));
+      default:
+        return segs;
+    }
+  }
+
+  function renderSegmentsGrid() {
+    const grid = $("segments-grid");
+    grid.innerHTML = "";
+    const segs = filteredSegments();
+    if (!segs.length) {
+      grid.innerHTML = `<div class="empty-hint">Nenhum trecho corresponde a este filtro.</div>`;
+      return;
+    }
+
+    const pid = state.activeProjectId;
+
+    segs.forEach((seg) => {
+      const selected = isSegmentSelected(seg.id);
+      const card = document.createElement("article");
+      card.className = `seg-card ${selected ? "selected" : ""} ${state.playingSegment?.id === seg.id ? "playing" : ""}`;
+      card.dataset.segId = seg.id;
+
+      const thumbs = seg.thumbnails || [];
+      const firstThumbUrl = thumbs.length ? `/api/projects/${pid}/thumbs/${thumbs[0]}` : "";
+      const dotsHtml =
+        thumbs.length > 1
+          ? `<div class="seg-thumb-strip">${thumbs
+              .map((_, i) => `<span class="seg-thumb-dot ${i === 0 ? "active" : ""}"></span>`)
+              .join("")}</div>`
+          : "";
+
+      const tagsHtml = (seg.tags || [])
+        .map((t) => `<span class="mini-tag">${escapeHtml(t)}</span>`)
+        .join("");
+
+      card.innerHTML = `
+        <div class="seg-thumb-wrap" title="Clique para dar preview neste trecho">
+          ${firstThumbUrl ? `<img src="${firstThumbUrl}" alt="Thumbnail ${seg.id}" loading="lazy" />` : ""}
+          <div class="seg-overlay-top">
+            <span class="grade-badge ${seg.grade}">Nota ${seg.grade}</span>
+            <span class="time-chip">${fmtTime(seg.start)} – ${fmtTime(seg.end)} (${seg.duration.toFixed(1)}s)</span>
+          </div>
+          ${dotsHtml}
+        </div>
+        <div class="seg-body">
+          <div class="seg-head">
+            <label class="seg-select-label">
+              <input type="checkbox" class="chk-select-seg" ${selected ? "checked" : ""} />
+              <span>${seg.id}</span>
+            </label>
+            <span class="seg-score">${Math.round(seg.score)}/100${seg.ai_used ? " · IA" : ""}</span>
+          </div>
+          <p class="seg-reason">${escapeHtml(seg.reason)}</p>
+          ${tagsHtml ? `<div class="seg-tags">${tagsHtml}</div>` : ""}
+          <div class="seg-controls">
+            <div class="grade-switcher" role="group" aria-label="Alterar classificação">
+              ${["A", "B", "C"]
+                .map(
+                  (g) =>
+                    `<button type="button" class="grade-btn ${seg.grade === g ? `active ${g}` : ""}" data-grade="${g}">${g}</button>`
+                )
+                .join("")}
+            </div>
+            <div class="trim-inline" title="Ajuste fino em segundos (início / fim)">
+              <input type="number" step="0.2" min="0" class="inp-trim-start" value="${seg.start.toFixed(1)}" aria-label="Início (s)" />
+              <span>–</span>
+              <input type="number" step="0.2" min="0.3" class="inp-trim-end" value="${seg.end.toFixed(1)}" aria-label="Fim (s)" />
+            </div>
+          </div>
+        </div>
+      `;
+
+      // Hover scrub across the 3 extracted thumbnails
+      const thumbWrap = card.querySelector(".seg-thumb-wrap");
+      const imgEl = thumbWrap.querySelector("img");
+      const dotEls = thumbWrap.querySelectorAll(".seg-thumb-dot");
+      if (thumbs.length > 1 && imgEl) {
+        thumbWrap.addEventListener("mousemove", (ev) => {
+          const r = thumbWrap.getBoundingClientRect();
+          const ratio = Math.min(0.999, Math.max(0, (ev.clientX - r.left) / r.width));
+          const idx = Math.floor(ratio * thumbs.length);
+          const url = `/api/projects/${pid}/thumbs/${thumbs[idx]}`;
+          if (imgEl.getAttribute("src") !== url) {
+            imgEl.setAttribute("src", url);
+            dotEls.forEach((d, di) => d.classList.toggle("active", di === idx));
+          }
+        });
+      }
+      thumbWrap.addEventListener("click", () => playSegment(seg));
+
+      // Toggle selection checkbox
+      card.querySelector(".chk-select-seg").addEventListener("change", (ev) => {
+        if (ev.target.checked) {
+          if (!isSegmentSelected(seg.id)) {
+            state.selection.push({
+              segment_id: seg.id,
+              start: seg.start,
+              end: seg.end,
+              grade: seg.grade,
+              note: "",
+            });
+          }
+        } else {
+          state.selection = state.selection.filter((it) => it.segment_id !== seg.id);
+        }
+        card.classList.toggle("selected", ev.target.checked);
+        drawWaveform();
+        persistSelection();
+      });
+
+      // Manual grade buttons
+      card.querySelectorAll(".grade-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const newGrade = btn.dataset.grade;
+          if (newGrade === seg.grade) return;
+          await updateSegmentOnServer(seg.id, { grade: newGrade });
+        });
+      });
+
+      // Manual trim inputs
+      const startInp = card.querySelector(".inp-trim-start");
+      const endInp = card.querySelector(".inp-trim-end");
+      const handleTrim = async () => {
+        const ns = parseFloat(startInp.value);
+        const ne = parseFloat(endInp.value);
+        if (Number.isNaN(ns) || Number.isNaN(ne) || ne <= ns + 0.25) return;
+        await updateSegmentOnServer(seg.id, { start: ns, end: ne });
+      };
+      startInp.addEventListener("change", handleTrim);
+      endInp.addEventListener("change", handleTrim);
+
+      grid.appendChild(card);
+    });
+  }
+
+  async function updateSegmentOnServer(segmentId, patch) {
+    try {
+      const res = await api(`/api/projects/${state.activeProjectId}/segments/${segmentId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const idx = state.analysis.segments.findIndex((s) => s.id === segmentId);
+      if (idx >= 0) state.analysis.segments[idx] = res.segment;
+      state.analysis.counts = res.counts;
+
+      // Sync selection item if selected
+      state.selection.forEach((it) => {
+        if (it.segment_id === segmentId) {
+          it.start = res.segment.start;
+          it.end = res.segment.end;
+          it.grade = res.segment.grade;
+        }
+      });
+
+      renderFlow1Summary();
+      renderCuratePanel();
+      renderFlow2Panel();
+    } catch (err) {
+      toast(`Erro ao atualizar trecho: ${err.message}`, "error");
+    }
+  }
+
+  // ---------- Flow 2 Panel ----------
+  function renderFlow2Panel() {
+    const queue = $("selection-queue");
+    $("f2-sel-count").textContent = String(state.selection.length);
+    const totalDur = state.selection.reduce((acc, it) => acc + Math.max(0, it.end - it.start), 0);
+    $("f2-total-dur").textContent = fmtTime(totalDur);
+
+    queue.innerHTML = "";
+    if (!state.selection.length) {
+      queue.innerHTML = `<div class="empty-hint">Nenhum trecho selecionado. Volte à aba Curadoria e marque os trechos desejados.</div>`;
+    } else {
+      const pid = state.activeProjectId;
+      const segMap = new Map((state.analysis?.segments || []).map((s) => [s.id, s]));
+
+      state.selection.forEach((item, idx) => {
+        const seg = segMap.get(item.segment_id);
+        const thumbUrl = seg?.thumbnails?.[0] ? `/api/projects/${pid}/thumbs/${seg.thumbnails[0]}` : "";
+        const row = document.createElement("div");
+        row.className = "queue-item";
+        row.innerHTML = `
+          <span class="queue-order">${String(idx + 1).padStart(2, "0")}</span>
+          ${thumbUrl ? `<img class="queue-thumb" src="${thumbUrl}" alt="${item.segment_id}" />` : `<div class="queue-thumb"></div>`}
+          <div class="queue-info">
+            <div class="queue-info-top">
+              <span class="grade-badge ${item.grade}">${item.grade}</span>
+              <span>${item.segment_id}</span>
+            </div>
+            <div class="queue-info-times">${fmtTime(item.start)} → ${fmtTime(item.end)} (${(item.end - item.start).toFixed(1)}s)</div>
+          </div>
+          <div class="queue-actions">
+            <button type="button" class="btn btn-ghost btn-sm btn-up" title="Mover para cima" ${idx === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="btn btn-ghost btn-sm btn-down" title="Mover para baixo" ${idx === state.selection.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="btn btn-ghost btn-sm danger-text btn-rem" title="Remover">✕</button>
+          </div>
+        `;
+
+        row.querySelector(".btn-up").addEventListener("click", () => {
+          if (idx === 0) return;
+          [state.selection[idx - 1], state.selection[idx]] = [state.selection[idx], state.selection[idx - 1]];
+          persistSelection();
+        });
+        row.querySelector(".btn-down").addEventListener("click", () => {
+          if (idx >= state.selection.length - 1) return;
+          [state.selection[idx + 1], state.selection[idx]] = [state.selection[idx], state.selection[idx + 1]];
+          persistSelection();
+        });
+        row.querySelector(".btn-rem").addEventListener("click", () => {
+          state.selection.splice(idx, 1);
+          renderCuratePanel();
+          persistSelection();
+        });
+
+        queue.appendChild(row);
+      });
+    }
+
+    renderExportsHistory();
+  }
+
+  function renderExportsHistory() {
+    const box = $("exports-history");
+    const exportsList = state.activeProject?.exports || [];
+    box.innerHTML = "";
+    if (!exportsList.length) {
+      box.innerHTML = `<div class="empty-hint">Nenhuma exportação gerada neste projeto ainda.</div>`;
+      return;
+    }
+
+    exportsList.forEach((exp) => {
+      const card = document.createElement("div");
+      card.className = "export-card";
+      const modeTitle = exp.mode === "montage" ? "Videoclipe único" : `${exp.clip_count} mini-vídeos`;
+      const artsHtml = (exp.artifacts || [])
+        .map(
+          (a) => `
+          <div class="artifact-row">
+            <span class="artifact-name" title="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
+              <span class="muted mono small">${fmtBytes(a.size_bytes)}</span>
+              <a class="btn btn-secondary btn-sm" href="${a.url}" target="_blank" rel="noopener">Abrir</a>
+            </div>
+          </div>`
+        )
+        .join("");
+
+      card.innerHTML = `
+        <div class="export-card-head">
+          <div>
+            <strong>${modeTitle}</strong>
+            <span class="muted small mono"> · ${fmtTime(exp.total_duration)} · ${exp.encoder_used}</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm btn-open-dir">Abrir pasta</button>
+        </div>
+        <div class="export-artifacts">${artsHtml}</div>
+      `;
+
+      card.querySelector(".btn-open-dir").addEventListener("click", async () => {
+        try {
+          const res = await api("/api/system/open-folder", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: exp.output_dir }),
+          });
+          if (!res.ok) toast(`Pasta salva em: ${exp.output_dir}`);
+        } catch (_) {
+          toast(`Pasta salva em: ${exp.output_dir}`);
+        }
+      });
+
+      box.appendChild(card);
+    });
+  }
+
+  async function submitFlow2(e) {
+    e.preventDefault();
+    if (!state.activeProjectId) return;
+    if (!state.selection.length) {
+      toast("Selecione pelo menos um trecho na aba Curadoria antes de exportar.", "error");
+      return;
+    }
+
+    const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
+    const payload = {
+      mode,
+      encoder: $("f2-encoder").value,
+      transition: $("f2-transition").value,
+      crossfade_sec: parseFloat($("f2-crossfade-sec").value) || 0.35,
+      normalize_audio: $("f2-normalize-audio").checked,
+      output_name: $("f2-output-name").value.trim(),
+      export_edl: $("f2-export-edl").checked,
+      items: state.selection,
+    };
+
+    try {
+      $("btn-run-flow2").disabled = true;
+      const job = await api(`/api/projects/${state.activeProjectId}/flow2`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      await pollJob(job.job_id, async () => {
+        await openProject(state.activeProjectId);
+        toast("Fluxo 2 concluído! Vídeo exportado com sucesso.", "ok");
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-run-flow2").disabled = false;
+    }
+  }
+
+  // ---------- Background Job Polling ----------
+  async function pollJob(jobId, onComplete) {
+    state.activeJobId = jobId;
+    const banner = $("job-banner");
+    banner.classList.remove("hidden");
+
+    while (true) {
+      const job = await api(`/api/jobs/${jobId}`);
+      const pct = Math.round((job.progress || 0) * 100);
+      $("job-stage").textContent = job.stage || "Processando...";
+      $("job-message").textContent = job.message || "";
+      $("job-pct").textContent = `${pct}%`;
+      $("job-progress-fill").style.width = `${pct}%`;
+
+      if (job.status === "completed") {
+        setTimeout(() => {
+          if (state.activeJobId === jobId) banner.classList.add("hidden");
+        }, 1600);
+        if (onComplete) await onComplete(job);
+        return job;
+      }
+      if (job.status === "failed") {
+        banner.classList.add("hidden");
+        throw new Error(job.error || "A tarefa falhou.");
+      }
+      await new Promise((r) => setTimeout(r, 450));
+    }
+  }
+
+  // ---------- Local File Browser Modal ----------
+  function openNewProjectModal() {
+    $("modal-new-project").classList.remove("hidden");
+    loadFsBrowser("");
+  }
+
+  function closeNewProjectModal() {
+    $("modal-new-project").classList.add("hidden");
+  }
+
+  async function loadFsBrowser(path) {
+    try {
+      const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}`);
+      state.fsCurrentPath = data.current_path;
+      state.fsParentPath = data.parent_path;
+
+      $("fs-current-path").textContent = data.current_path;
+      $("btn-fs-up").disabled = !data.parent_path;
+
+      const qp = $("fs-quick-paths");
+      qp.innerHTML = "";
+      (data.quick_paths || []).forEach((q) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "pill-btn";
+        b.textContent = q.label;
+        b.addEventListener("click", () => loadFsBrowser(q.path));
+        qp.appendChild(b);
+      });
+
+      const entries = $("fs-entries");
+      entries.innerHTML = "";
+
+      if (!data.directories.length && !data.videos.length) {
+        entries.innerHTML = `<div class="empty-hint" style="padding:14px">Nenhuma pasta ou vídeo encontrado aqui.</div>`;
+        return;
+      }
+
+      data.directories.forEach((d) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "fs-row";
+        row.innerHTML = `<span class="fs-name">📁 ${escapeHtml(d.name)}</span><span class="muted small">Pasta</span>`;
+        row.addEventListener("click", () => loadFsBrowser(d.path));
+        entries.appendChild(row);
+      });
+
+      data.videos.forEach((v) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "fs-row video";
+        row.innerHTML = `<span class="fs-name">🎬 ${escapeHtml(v.name)}</span><span class="mono small muted">${fmtBytes(v.size_bytes)}</span>`;
+        row.addEventListener("click", () => {
+          $("input-local-path").value = v.path;
+          createLocalProject(v.path);
+        });
+        entries.appendChild(row);
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  }
+
+  async function createLocalProject(videoPath) {
+    if (!videoPath || !videoPath.trim()) return;
+    try {
+      $("btn-open-local-path").disabled = true;
+      const proj = await api("/api/projects/local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ video_path: videoPath.trim() }),
+      });
+      closeNewProjectModal();
+      await loadProjects(proj.id);
+      switchTab("flow1");
+      toast(`Vídeo "${proj.name}" carregado! Pronto para o Fluxo 1.`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-open-local-path").disabled = false;
+    }
+  }
+
+  async function submitUpload(e) {
+    e.preventDefault();
+    const fileInput = $("input-upload-file");
+    if (!fileInput.files.length) return;
+
+    const fd = new FormData();
+    fd.append("file", fileInput.files[0]);
+    const customName = $("input-upload-name").value.trim();
+    if (customName) fd.append("name", customName);
+
+    try {
+      $("btn-submit-upload").disabled = true;
+      $("btn-submit-upload").textContent = "Enviando...";
+      const proj = await api("/api/projects/upload", { method: "POST", body: fd });
+      closeNewProjectModal();
+      $("upload-form").reset();
+      await loadProjects(proj.id);
+      switchTab("flow1");
+      toast(`Vídeo "${proj.name}" enviado! Pronto para o Fluxo 1.`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-submit-upload").disabled = false;
+      $("btn-submit-upload").textContent = "Enviar e criar projeto";
+    }
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // ---------- Event Wiring ----------
+  function wireEvents() {
+    // Top step tabs
+    document.querySelectorAll(".step-tab").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    // Modals
+    $("btn-new-project").addEventListener("click", openNewProjectModal);
+    $("btn-empty-new").addEventListener("click", openNewProjectModal);
+    $("btn-close-modal").addEventListener("click", closeNewProjectModal);
+    $("modal-new-project").addEventListener("click", (e) => {
+      if (e.target.id === "modal-new-project") closeNewProjectModal();
+    });
+
+    document.querySelectorAll(".modal-tab").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll(".modal-tab").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        $("mtab-browse").classList.toggle("hidden", b.dataset.mtab !== "browse");
+        $("mtab-upload").classList.toggle("hidden", b.dataset.mtab !== "upload");
+      });
+    });
+
+    $("btn-fs-up").addEventListener("click", () => {
+      if (state.fsParentPath) loadFsBrowser(state.fsParentPath);
+    });
+    $("btn-open-local-path").addEventListener("click", () => {
+      createLocalProject($("input-local-path").value);
+    });
+    $("upload-form").addEventListener("submit", submitUpload);
+
+    // Delete project
+    $("btn-delete-project").addEventListener("click", async () => {
+      if (!state.activeProjectId) return;
+      if (!confirm(`Remover o projeto "${state.activeProject.name}" do workspace? (Seu vídeo original no disco NÃO será apagado.)`)) {
+        return;
+      }
+      await api(`/api/projects/${state.activeProjectId}`, { method: "DELETE" });
+      state.activeProjectId = null;
+      await loadProjects();
+      toast("Projeto removido do workspace.");
+    });
+
+    // Flow 1 form interactions
+    $("f1-style").addEventListener("change", () => {
+      const p = state.system?.presets?.find((x) => x.id === $("f1-style").value);
+      if (p) $("f1-style-desc").textContent = p.short_description;
+    });
+    document.querySelectorAll('input[name="mode"]').forEach((r) => {
+      r.addEventListener("change", () => {
+        const isOllama = document.querySelector('input[name="mode"]:checked')?.value === "ollama";
+        $("ollama-options").classList.toggle("hidden", !isOllama);
+      });
+    });
+    $("f1-sensitivity").addEventListener("input", (e) => ($("f1-sens-val").textContent = Number(e.target.value).toFixed(2)));
+    $("f1-grade-a").addEventListener("input", (e) => ($("f1-a-val").textContent = e.target.value));
+    $("f1-grade-b").addEventListener("input", (e) => ($("f1-b-val").textContent = e.target.value));
+    $("flow1-form").addEventListener("submit", submitFlow1);
+
+    // Curate filters & batch selection
+    document.querySelectorAll(".filter-pills .pill-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".filter-pills .pill-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        state.gradeFilter = btn.dataset.filter;
+        renderSegmentsGrid();
+      });
+    });
+
+    $("btn-sel-a").addEventListener("click", () => {
+      const segs = (state.analysis?.segments || []).filter((s) => s.grade === "A");
+      state.selection = segs.map((s) => ({ segment_id: s.id, start: s.start, end: s.end, grade: s.grade, note: "" }));
+      renderCuratePanel();
+      persistSelection();
+      toast(`${segs.length} trechos Nota A selecionados.`, "ok");
+    });
+
+    $("btn-sel-ab").addEventListener("click", () => {
+      const segs = (state.analysis?.segments || []).filter((s) => s.grade === "A" || s.grade === "B");
+      state.selection = segs.map((s) => ({ segment_id: s.id, start: s.start, end: s.end, grade: s.grade, note: "" }));
+      renderCuratePanel();
+      persistSelection();
+      toast(`${segs.length} trechos Nota A + B selecionados.`, "ok");
+    });
+
+    $("btn-sel-clear").addEventListener("click", () => {
+      state.selection = [];
+      renderCuratePanel();
+      persistSelection();
+    });
+
+    $("btn-goto-flow1").addEventListener("click", () => switchTab("flow1"));
+    $("btn-goto-flow2").addEventListener("click", () => switchTab("flow2"));
+
+    // Waveform click-to-play
+    $("waveform-canvas").addEventListener("click", (ev) => {
+      if (!state.analysis) return;
+      const rect = ev.currentTarget.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+      const duration = state.analysis.waveform_duration || state.activeProject?.video?.duration || 1;
+      const t = ratio * duration;
+      const hit = (state.analysis.segments || []).find((s) => t >= s.start && t <= s.end);
+      if (hit) {
+        playSegment(hit);
+      } else {
+        $("video-player").currentTime = t;
+      }
+    });
+
+    // Video player segment stop & playhead update
+    const player = $("video-player");
+    player.addEventListener("timeupdate", () => {
+      if (state.playingSegment && $("chk-loop-segment").checked) {
+        if (player.currentTime >= state.playingSegment.end) {
+          player.pause();
+          state.playingSegment = null;
+        }
+      }
+      if (state.activeTab === "curate") drawWaveform();
+    });
+
+    window.addEventListener("resize", () => {
+      if (state.activeTab === "curate") drawWaveform();
+    });
+
+    // Flow 2 form interactions
+    const updateFlow2Visibility = () => {
+      const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
+      $("montage-options").classList.toggle("hidden", mode !== "montage");
+      $("crossfade-dur-wrap").classList.toggle("hidden", $("f2-transition").value !== "crossfade");
+    };
+    document.querySelectorAll('input[name="export_mode"]').forEach((r) => r.addEventListener("change", updateFlow2Visibility));
+    $("f2-transition").addEventListener("change", updateFlow2Visibility);
+    updateFlow2Visibility();
+
+    $("flow2-form").addEventListener("submit", submitFlow2);
+  }
+
+  // ---------- Boot ----------
+  async function init() {
+    wireEvents();
+    await loadSystemStatus();
+    await loadProjects();
+  }
+
+  init();
+})();
