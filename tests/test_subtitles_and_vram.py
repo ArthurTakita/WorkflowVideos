@@ -3,7 +3,6 @@ from __future__ import annotations
 import subprocess
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +18,7 @@ from backend.transcriber import (
     entries_to_ass,
     entries_to_srt,
     slice_transcript_for_interval,
+    split_into_readable_subtitles,
 )
 
 
@@ -60,7 +60,7 @@ def _wait_job(client: TestClient, job_id: str, timeout: float = 30.0) -> dict:
     deadline = time.time() + timeout
     while time.time() < deadline:
         job = client.get(f"/api/jobs/{job_id}").json()
-        if job["status"] in ("completed", "failed"):
+        if job["status"] in ("completed", "failed", "cancelled"):
             return job
         time.sleep(0.15)
     raise TimeoutError(f"Job {job_id} timed out")
@@ -88,6 +88,45 @@ def test_srt_ass_formatting_and_slicing():
     assert sliced[0].end == pytest.approx(10.8, abs=0.01)
     assert sliced[1].start == pytest.approx(11.2, abs=0.01)
     assert sliced[1].end == pytest.approx(13.0, abs=0.01)
+
+
+def test_split_into_readable_subtitles_prevents_giant_captions():
+    # Case 1: Word-level timestamps spanning 18 seconds -> must split into <= 4.0s short cues
+    words = []
+    sample_words = (
+        "Hoje vamos mostrar toda a nossa viagem incrível pela praia com sol forte "
+        "e ondas gigantes enquanto testamos a câmera nova em ação o dia inteiro."
+    ).split(" ")
+    t = 0.0
+    for w in sample_words:
+        words.append({"start": round(t, 2), "end": round(t + 0.65, 2), "word": w})
+        t += 0.7
+
+    cues_w = split_into_readable_subtitles(
+        [{"start": 0.0, "end": t, "text": " ".join(sample_words), "words": words}],
+        max_duration=4.0,
+        max_chars=68,
+    )
+    assert len(cues_w) >= 4
+    for c in cues_w:
+        assert (c.end - c.start) <= 4.1
+        assert len(c.text) <= 72
+
+    # Case 2: No word timestamps, one giant 25s caption covering entire video -> still split cleanly!
+    giant_text = (
+        "Esse vídeo inteiro acabou vindo como um único bloco gigante de texto "
+        "mas o divisor de legendas precisa quebrar em várias legendas curtas "
+        "e fáceis de ler durante a reprodução do videoclipe final."
+    )
+    cues_fb = split_into_readable_subtitles(
+        [{"start": 0.0, "end": 25.0, "text": giant_text, "words": []}],
+        max_duration=4.0,
+        max_chars=68,
+    )
+    assert len(cues_fb) >= 4
+    for c in cues_fb:
+        assert (c.end - c.start) <= 4.1
+        assert len(c.text) <= 76
 
 
 def test_vram_manager_endpoints(monkeypatch: pytest.MonkeyPatch):
@@ -135,7 +174,9 @@ def test_vram_manager_endpoints(monkeypatch: pytest.MonkeyPatch):
     assert u_all.json()["ok"] is True
 
 
-def test_transcription_and_flow2_subtitles_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_transcription_cuda_fallback_cancel_and_flow2_subtitles_e2e(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     ws = tmp_path / "workspace"
     monkeypatch.setattr(cfg_mod, "WORKSPACE_DIR", ws)
     monkeypatch.setattr(cfg_mod, "PROJECTS_DIR", ws / "projects")
@@ -145,56 +186,92 @@ def test_transcription_and_flow2_subtitles_e2e(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(app_mod, "UPLOADS_DIR", ws / "uploads")
     cfg_mod.ensure_workspace_dirs()
 
-    # Fake faster-whisper model so test runs instantaneously without downloading weights
-    import numpy as np
+    devices_tried: list[str] = []
 
-    class _FakeWhisper:
-        def transcribe(self, audio, language=None, **kwargs):
-            assert isinstance(audio, np.ndarray)
-            assert audio.dtype == np.float32
-            assert audio.size > 16000
-            segs = [
-                SimpleNamespace(start=0.2, end=2.6, text="Primeiro trecho em português."),
-                SimpleNamespace(start=3.6, end=6.4, text="Segundo trecho com ação e música!"),
-            ]
-            info = SimpleNamespace(language=language or "pt", language_probability=0.98)
-            return iter(segs), info
-
-    def _fake_loader(model_size: str, requested_device: str):
-        tr_mod._LOADED_INFO = {
-            "model_size": model_size,
-            "device": "cpu",
-            "compute_type": "int8",
-            "device_label": "cpu (mock)",
-            "loaded_at": "2026-12-20T00:00:00+00:00",
+    def _fake_subprocess(pcm_path, model_size, device, compute_type, language, duration, emit, cancel_event=None):
+        assert pcm_path.exists() and pcm_path.stat().st_size > 16000 * 4
+        devices_tried.append(f"{device}:{compute_type}")
+        # Simulate CUDA stalling/failing on first attempt -> must automatically fallback to CPU!
+        if device == "cuda":
+            raise tr_mod._CudaStallError("CUDA sem resposta (simulado)")
+        return {
+            "detected_language": language if language != "auto" else "pt",
+            "language_probability": 0.98,
+            "device_used": f"{device} ({compute_type})",
+            "raw_segments": [
+                {
+                    "start": 0.2,
+                    "end": 2.6,
+                    "text": "Primeiro trecho em português.",
+                    "words": [
+                        {"start": 0.2, "end": 0.8, "word": "Primeiro"},
+                        {"start": 0.8, "end": 1.3, "word": "trecho"},
+                        {"start": 1.3, "end": 1.6, "word": "em"},
+                        {"start": 1.6, "end": 2.6, "word": "português."},
+                    ],
+                },
+                {
+                    "start": 3.6,
+                    "end": 6.4,
+                    "text": "Segundo trecho com ação e música!",
+                    "words": [
+                        {"start": 3.6, "end": 4.2, "word": "Segundo"},
+                        {"start": 4.2, "end": 4.7, "word": "trecho"},
+                        {"start": 4.7, "end": 5.1, "word": "com"},
+                        {"start": 5.1, "end": 5.6, "word": "ação"},
+                        {"start": 5.6, "end": 5.9, "word": "e"},
+                        {"start": 5.9, "end": 6.4, "word": "música!"},
+                    ],
+                },
+            ],
         }
-        return _FakeWhisper(), "cpu (mock)"
 
-    monkeypatch.setattr(tr_mod, "_load_whisper_model", _fake_loader)
+    monkeypatch.setattr(tr_mod, "_run_whisper_subprocess", _fake_subprocess)
 
     video = _make_video(tmp_path / "fala_pt.mp4")
     client = TestClient(app_mod.app)
     proj_id = client.post("/api/projects/local", json={"video_path": str(video), "name": "Teste Legenda"}).json()["id"]
 
-    # 1. Run transcription (Portuguese default)
+    # 1. Run transcription with device="auto" -> verifies CUDA stall automatically falls back to CPU!
     tr_job_resp = client.post(
         f"/api/projects/{proj_id}/transcribe",
-        json={"language": "pt", "model_size": "small", "device": "auto", "unload_after": False},
+        json={
+            "language": "pt",
+            "model_size": "small",
+            "device": "auto",
+            "unload_after": True,
+            "max_cue_duration_sec": 4.0,
+            "max_cue_chars": 68,
+        },
     )
     assert tr_job_resp.status_code == 200
     tr_job = _wait_job(client, tr_job_resp.json()["job_id"])
     assert tr_job["status"] == "completed", tr_job.get("error")
+    assert devices_tried == ["cuda:int8_float16", "cpu:int8"]
+    assert "fallback" in tr_job["result"]["device_used"]
     assert tr_job["result"]["detected_language"] == "pt"
     assert tr_job["result"]["segment_count"] == 2
 
-    # Check Whisper appears in VRAM manager and can be unloaded
-    mem_before = client.get("/api/system/ai-memory").json()
-    assert mem_before["whisper"] is not None
-    assert mem_before["whisper"]["model_size"] == "small"
-    client.post("/api/system/ai-memory/unload", json={"target": "whisper"})
-    assert client.get("/api/system/ai-memory").json()["whisper"] is None
+    # 2. Test Cancel endpoint on a hanging job
+    def _blocking_subprocess(pcm_path, model_size, device, compute_type, language, duration, emit, cancel_event=None):
+        for _ in range(50):
+            if cancel_event and cancel_event.is_set():
+                raise tr_mod.TranscriptionCancelledError("Cancelado no teste.")
+            time.sleep(0.05)
+        raise AssertionError("Should have been cancelled")
 
-    # 2. Edit transcript & download .srt
+    monkeypatch.setattr(tr_mod, "_run_whisper_subprocess", _blocking_subprocess)
+    cancel_job_id = client.post(
+        f"/api/projects/{proj_id}/transcribe",
+        json={"language": "pt", "model_size": "small", "device": "cpu"},
+    ).json()["job_id"]
+    time.sleep(0.15)
+    c_resp = client.post(f"/api/jobs/{cancel_job_id}/cancel")
+    assert c_resp.status_code == 200
+    c_final = _wait_job(client, cancel_job_id)
+    assert c_final["status"] == "cancelled"
+
+    # 3. Edit transcript & download .srt
     tr_data = client.get(f"/api/projects/{proj_id}/transcript").json()["transcript"]
     tr_data["segments"][0]["text"] = "Primeiro trecho revisado em português!"
     upd = client.put(f"/api/projects/{proj_id}/transcript", json={"segments": tr_data["segments"]})
@@ -204,7 +281,7 @@ def test_transcription_and_flow2_subtitles_e2e(tmp_path: Path, monkeypatch: pyte
     assert srt_resp.status_code == 200
     assert "Primeiro trecho revisado em português!" in srt_resp.text
 
-    # 3. Save selection of 2 clips and run Flow 2 with BURNED subtitles (montage crossfade + export_srt)
+    # 4. Save selection of 2 clips and run Flow 2 with BURNED subtitles (montage crossfade + export_srt)
     sel_items = [
         {"segment_id": "seg_001", "start": 0.0, "end": 3.0, "grade": "A"},
         {"segment_id": "seg_002", "start": 3.4, "end": 6.6, "grade": "A"},
@@ -236,7 +313,7 @@ def test_transcription_and_flow2_subtitles_e2e(tmp_path: Path, monkeypatch: pyte
     assert len(burn_srts) == 1
     assert probe_video(burn_vids[0]["path"]).duration > 4.0
 
-    # 4. Run Flow 2 with SOFTSUB on mini-videos (clips mode)
+    # 5. Run Flow 2 with SOFTSUB on mini-videos (clips mode)
     soft_job = _wait_job(
         client,
         client.post(

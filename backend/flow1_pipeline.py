@@ -515,5 +515,14 @@ def run_flow1(
             ]
         save_selection(project_id, SelectionPayload(items=seed_items))
 
+    if ollama_model_to_use and config.unload_ollama_after:
+        emit(0.99, "Liberando VRAM", f"Descarregando modelo {ollama_model_to_use} da VRAM...")
+        try:
+            from .vram_manager import unload_ollama_model
+
+            unload_ollama_model(ollama_model_to_use)
+        except Exception:
+            pass
+
     emit(1.0, "Concluído", f"{len(segments)} trechos classificados (A: {counts['A']}, B: {counts['B']}, C: {counts['C']}).")
     return analysis

@@ -432,11 +432,37 @@
         ${a.used_cached_signals ? "Reutilizou cache de áudio/imagem" : "Extração completa salva em cache"} ·
         ${aiCount > 0 ? `${aiCount} refinados com Ollama` : "Modo rápido (sinais)"}
       </div>
-      <button id="btn-open-curate-from-summary" class="btn btn-secondary" type="button">
-        Abrir Galeria de Curadoria (${a.segments.length} trechos) →
-      </button>
+      <div class="summary-actions">
+        <button id="btn-open-curate-from-summary" class="btn btn-secondary" type="button">
+          Abrir Galeria de Curadoria (${a.segments.length} trechos) →
+        </button>
+        <button id="btn-f1-unload-vram" class="btn btn-ghost btn-sm" type="button">
+          Descarregar modelos da VRAM (Liberar GPU)
+        </button>
+      </div>
     `;
     $("btn-open-curate-from-summary").addEventListener("click", () => switchTab("curate"));
+    $("btn-f1-unload-vram").addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget;
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Liberando VRAM...";
+      try {
+        const res = await api("/api/system/ai-memory/unload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: "all" }),
+        });
+        state.aiMemory = res.status;
+        updateVramBadge();
+        toast("Modelos de IA descarregados da VRAM!", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = orig;
+      }
+    });
   }
 
   async function submitFlow1(e) {
@@ -456,6 +482,7 @@
       grade_b_threshold: parseFloat($("f1-grade-b").value) || 45,
       force_reextract: $("f1-force-reextract").checked,
       ollama_max_segments: parseInt($("f1-ollama-max").value, 10) || 40,
+      unload_ollama_after: $("f1-unload-ollama-after")?.checked ?? true,
     };
 
     try {
@@ -853,11 +880,15 @@
     e.preventDefault();
     if (!state.activeProjectId) return;
 
+    const rawMaxDur = parseFloat(String($("tr-max-dur")?.value || "4.0").replace(",", "."));
+    const rawMaxChars = parseInt(String($("tr-max-chars")?.value || "68"), 10);
     const payload = {
       language: $("tr-language").value || "pt",
       model_size: $("tr-model").value || "small",
       device: $("tr-device").value || "auto",
       unload_after: $("tr-unload-after").checked,
+      max_cue_duration_sec: Number.isFinite(rawMaxDur) ? Math.min(10.0, Math.max(1.5, rawMaxDur)) : 4.0,
+      max_cue_chars: Number.isFinite(rawMaxChars) ? Math.min(120, Math.max(24, rawMaxChars)) : 68,
     };
 
     const btn = $("btn-run-transcribe");
@@ -881,6 +912,7 @@
     } finally {
       btn.disabled = false;
       btn.textContent = origText;
+      refreshAiMemory();
     }
   }
 
@@ -902,6 +934,8 @@
   }
 
   // ---------- Flow 2 Panel ----------
+  let draggedQueueIdx = null;
+
   function renderFlow2Panel() {
     const queue = $("selection-queue");
     $("f2-sel-count").textContent = String(state.selection.length);
@@ -929,9 +963,12 @@
         const thumbUrl = seg?.thumbnails?.[0] ? `/api/projects/${pid}/thumbs/${seg.thumbnails[0]}` : "";
         const row = document.createElement("div");
         row.className = "queue-item";
+        row.draggable = true;
+        row.dataset.index = String(idx);
         row.innerHTML = `
+          <span class="drag-handle" title="Arraste para reordenar" aria-hidden="true">⋮⋮</span>
           <span class="queue-order">${String(idx + 1).padStart(2, "0")}</span>
-          ${thumbUrl ? `<img class="queue-thumb" src="${thumbUrl}" alt="${item.segment_id}" />` : `<div class="queue-thumb"></div>`}
+          ${thumbUrl ? `<img class="queue-thumb" src="${thumbUrl}" alt="${item.segment_id}" draggable="false" />` : `<div class="queue-thumb"></div>`}
           <div class="queue-info">
             <div class="queue-info-top">
               <span class="grade-badge ${item.grade}">${item.grade}</span>
@@ -945,6 +982,52 @@
             <button type="button" class="btn btn-ghost btn-sm danger-text btn-rem" title="Remover">✕</button>
           </div>
         `;
+
+        // Drag-and-drop reordering
+        row.addEventListener("dragstart", (ev) => {
+          draggedQueueIdx = idx;
+          row.classList.add("dragging");
+          if (ev.dataTransfer) {
+            ev.dataTransfer.effectAllowed = "move";
+            ev.dataTransfer.setData("text/plain", String(idx));
+          }
+        });
+
+        row.addEventListener("dragover", (ev) => {
+          ev.preventDefault();
+          if (draggedQueueIdx === null || draggedQueueIdx === idx) return;
+          if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+          const rect = row.getBoundingClientRect();
+          const after = ev.clientY > rect.top + rect.height / 2;
+          row.classList.toggle("drag-over-bottom", after);
+          row.classList.toggle("drag-over-top", !after);
+        });
+
+        row.addEventListener("dragleave", () => {
+          row.classList.remove("drag-over-top", "drag-over-bottom");
+        });
+
+        row.addEventListener("drop", (ev) => {
+          ev.preventDefault();
+          const dropAfter = row.classList.contains("drag-over-bottom");
+          row.classList.remove("drag-over-top", "drag-over-bottom");
+          if (draggedQueueIdx === null || draggedQueueIdx === idx) return;
+
+          const [moved] = state.selection.splice(draggedQueueIdx, 1);
+          let insertAt = idx > draggedQueueIdx ? idx - 1 : idx;
+          if (dropAfter) insertAt += 1;
+          insertAt = Math.max(0, Math.min(state.selection.length, insertAt));
+          state.selection.splice(insertAt, 0, moved);
+          draggedQueueIdx = null;
+          persistSelection();
+        });
+
+        row.addEventListener("dragend", () => {
+          draggedQueueIdx = null;
+          queue.querySelectorAll(".queue-item").forEach((el) => {
+            el.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+          });
+        });
 
         row.querySelector(".btn-up").addEventListener("click", () => {
           if (idx === 0) return;
@@ -1083,6 +1166,9 @@
   async function pollJob(jobId, onComplete) {
     state.activeJobId = jobId;
     const banner = $("job-banner");
+    const cancelBtn = $("btn-cancel-job");
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "Cancelar";
     banner.classList.remove("hidden");
 
     while (true) {
@@ -1098,6 +1184,12 @@
           if (state.activeJobId === jobId) banner.classList.add("hidden");
         }, 1600);
         if (onComplete) await onComplete(job);
+        return job;
+      }
+      if (job.status === "cancelled") {
+        banner.classList.add("hidden");
+        toast("Tarefa cancelada e VRAM liberada.");
+        await refreshAiMemory();
         return job;
       }
       if (job.status === "failed") {
@@ -1319,7 +1411,22 @@
     });
 
     $("btn-goto-flow1").addEventListener("click", () => switchTab("flow1"));
+    $("btn-goto-subtitles").addEventListener("click", () => switchTab("subtitles"));
     $("btn-goto-flow2").addEventListener("click", () => switchTab("flow2"));
+
+    $("btn-cancel-job").addEventListener("click", async () => {
+      if (!state.activeJobId) return;
+      const btn = $("btn-cancel-job");
+      btn.disabled = true;
+      btn.textContent = "Cancelando...";
+      try {
+        await api(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+      } catch (err) {
+        toast(`Erro ao cancelar: ${err.message}`, "error");
+        btn.disabled = false;
+        btn.textContent = "Cancelar";
+      }
+    });
 
     // Waveform click-to-play
     $("waveform-canvas").addEventListener("click", (ev) => {

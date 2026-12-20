@@ -14,7 +14,7 @@ SubtitleMode = Literal["none", "burn", "soft"]
 WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3-turbo"]
 WhisperDevice = Literal["auto", "cuda", "cpu"]
 JobKind = Literal["flow1", "flow2", "transcribe"]
-JobState = Literal["queued", "running", "completed", "failed"]
+JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
 
 
 class VideoMetadata(BaseModel):
@@ -76,6 +76,7 @@ class Flow1Config(BaseModel):
     grade_b_threshold: float = Field(default=45.0, ge=15.0, le=85.0)
     force_reextract: bool = False
     ollama_max_segments: int = Field(default=40, ge=1, le=300)
+    unload_ollama_after: bool = True
 
 
 class AnalysisResult(BaseModel):
@@ -133,7 +134,9 @@ class TranscribeRequest(BaseModel):
     language: str = "pt"
     model_size: WhisperModelSize = "small"
     device: WhisperDevice = "auto"
-    unload_after: bool = False
+    unload_after: bool = True
+    max_cue_duration_sec: float = Field(default=4.0, ge=1.5, le=10.0)
+    max_cue_chars: int = Field(default=68, ge=24, le=120)
 
 
 class TranscriptUpdatePayload(BaseModel):

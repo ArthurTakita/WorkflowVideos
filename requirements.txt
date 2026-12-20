@@ -8,4 +8,6 @@ scipy>=1.13.0
 opencv-python-headless>=4.10.0
 Pillow>=10.4.0
 faster-whisper>=1.1.0
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12; sys_platform == "win32"
 pytest>=8.3.0

@@ -58,6 +58,7 @@ from .storage import (
 from .transcriber import (
     SUPPORTED_LANGUAGES,
     WHISPER_MODELS,
+    TranscriptionCancelledError,
     entries_to_srt,
     is_faster_whisper_installed,
     run_transcription,
@@ -86,9 +87,10 @@ app.add_middleware(
 
 _JOBS_LOCK = threading.RLock()
 _JOBS: dict[str, JobStatus] = {}
+_JOB_CANCEL_EVENTS: dict[str, threading.Event] = {}
 
 
-def _create_job(project_id: str, kind: JobKind) -> JobStatus:
+def _create_job(project_id: str, kind: JobKind) -> tuple[JobStatus, threading.Event]:
     now = utc_now_iso()
     job = JobStatus(
         job_id=uuid.uuid4().hex[:12],
@@ -101,9 +103,11 @@ def _create_job(project_id: str, kind: JobKind) -> JobStatus:
         created_at=now,
         updated_at=now,
     )
+    cancel_ev = threading.Event()
     with _JOBS_LOCK:
         _JOBS[job.job_id] = job
-    return job
+        _JOB_CANCEL_EVENTS[job.job_id] = cancel_ev
+    return job, cancel_ev
 
 
 def _update_job(job_id: str, **fields: Any) -> None:
@@ -119,9 +123,9 @@ def _update_job(job_id: str, **fields: Any) -> None:
 def _launch_background_job(
     project_id: str,
     kind: JobKind,
-    target_fn: Callable[[Callable[[float, str, str], None]], dict[str, Any]],
+    target_fn: Callable[[Callable[[float, str, str], None], threading.Event], dict[str, Any]],
 ) -> JobStatus:
-    job = _create_job(project_id, kind)
+    job, cancel_ev = _create_job(project_id, kind)
 
     def _runner() -> None:
         _update_job(job.job_id, status="running", progress=0.02, stage="Iniciando")
@@ -129,13 +133,28 @@ def _launch_background_job(
             def _progress(pct: float, stage: str, msg: str) -> None:
                 _update_job(job.job_id, progress=pct, stage=stage, message=msg)
 
-            res = target_fn(_progress)
+            res = target_fn(_progress, cancel_ev)
+            if cancel_ev.is_set():
+                _update_job(
+                    job.job_id,
+                    status="cancelled",
+                    stage="Cancelado",
+                    message="Tarefa cancelada pelo usuário.",
+                )
+            else:
+                _update_job(
+                    job.job_id,
+                    status="completed",
+                    progress=1.0,
+                    stage="Concluído",
+                    result=res,
+                )
+        except TranscriptionCancelledError as exc:
             _update_job(
                 job.job_id,
-                status="completed",
-                progress=1.0,
-                stage="Concluído",
-                result=res,
+                status="cancelled",
+                stage="Cancelado",
+                message=str(exc),
             )
         except Exception as exc:
             _update_job(
@@ -462,7 +481,7 @@ def api_start_flow1(project_id: str, config: Flow1Config) -> dict[str, Any]:
     if not get_project(project_id):
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
-    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
+    def _work(cb: Callable[[float, str, str], None], _cancel: threading.Event) -> dict[str, Any]:
         res = run_flow1(project_id=project_id, config=config, progress_cb=cb)
         return {
             "detected_style": res.detected_style,
@@ -554,8 +573,8 @@ def api_start_transcription(project_id: str, req: TranscribeRequest) -> dict[str
     if not rec.video.has_audio:
         raise HTTPException(status_code=400, detail="Este vídeo não possui faixa de áudio para transcrever.")
 
-    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
-        res = run_transcription(project_id=project_id, req=req, progress_cb=cb)
+    def _work(cb: Callable[[float, str, str], None], cancel_ev: threading.Event) -> dict[str, Any]:
+        res = run_transcription(project_id=project_id, req=req, progress_cb=cb, cancel_event=cancel_ev)
         return {
             "detected_language": res.detected_language,
             "segment_count": len(res.segments),
@@ -615,7 +634,7 @@ def api_start_flow2(project_id: str, req: Flow2Request) -> dict[str, Any]:
             detail="Nenhum trecho selecionado. Marque ao menos um trecho antes de rodar o Fluxo 2.",
         )
 
-    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
+    def _work(cb: Callable[[float, str, str], None], _cancel: threading.Event) -> dict[str, Any]:
         rec = run_flow2(project_id=project_id, req=req, progress_cb=cb)
         return rec.model_dump()
 
@@ -630,6 +649,24 @@ def api_get_job(job_id: str) -> dict[str, Any]:
     if not job:
         raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
     return job.model_dump()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def api_cancel_job(job_id: str) -> dict[str, Any]:
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        cancel_ev = _JOB_CANCEL_EVENTS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Tarefa não encontrada.")
+    if cancel_ev:
+        cancel_ev.set()
+    if job.kind == "transcribe":
+        unload_whisper_model()
+    if job.status in ("queued", "running"):
+        _update_job(job_id, status="cancelled", stage="Cancelado", message="Cancelando tarefa e liberando VRAM...")
+    with _JOBS_LOCK:
+        updated = _JOBS[job_id]
+    return updated.model_dump()
 
 
 # ---------------------------------------------------------------------------

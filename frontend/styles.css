@@ -1118,13 +1118,54 @@ h1, h2, h3, h4, p {
 
 .queue-item {
   display: grid;
-  grid-template-columns: 26px 86px minmax(0, 1fr) auto;
+  grid-template-columns: 18px 26px 86px minmax(0, 1fr) auto;
   align-items: center;
-  gap: 10px;
+  gap: 9px;
   padding: 8px 10px;
   border-radius: var(--radius-md);
   background: var(--bg-base);
   border: 1px solid var(--border-subtle);
+  cursor: grab;
+  transition: border-color 0.14s ease, opacity 0.14s ease, transform 0.12s ease;
+}
+
+.queue-item:active {
+  cursor: grabbing;
+}
+
+.queue-item.dragging {
+  opacity: 0.42;
+  border-color: var(--accent);
+}
+
+.queue-item.drag-over-top {
+  box-shadow: inset 0 2px 0 0 var(--accent);
+  border-top-color: var(--accent);
+}
+
+.queue-item.drag-over-bottom {
+  box-shadow: inset 0 -2px 0 0 var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.drag-handle {
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  user-select: none;
+  text-align: center;
+}
+
+.job-banner-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.summary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .queue-order {
