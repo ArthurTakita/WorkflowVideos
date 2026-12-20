@@ -740,24 +740,31 @@
     }
 
     const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
+    const rawCrossfade = parseFloat(String($("f2-crossfade-sec").value || "0.35").replace(",", "."));
+    const crossfadeSec = Number.isFinite(rawCrossfade) ? Math.min(2.0, Math.max(0.1, rawCrossfade)) : 0.35;
+
     const payload = {
       mode,
       encoder: $("f2-encoder").value,
       transition: $("f2-transition").value,
-      crossfade_sec: parseFloat($("f2-crossfade-sec").value) || 0.35,
+      crossfade_sec: crossfadeSec,
       normalize_audio: $("f2-normalize-audio").checked,
       output_name: $("f2-output-name").value.trim(),
       export_edl: $("f2-export-edl").checked,
       items: state.selection,
     };
 
+    const btn = $("btn-run-flow2");
+    const origText = btn.textContent;
     try {
-      $("btn-run-flow2").disabled = true;
+      btn.disabled = true;
+      btn.textContent = "Exportando vídeo...";
       const job = await api(`/api/projects/${state.activeProjectId}/flow2`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
+      $("job-banner").scrollIntoView({ behavior: "smooth", block: "nearest" });
       await pollJob(job.job_id, async () => {
         await openProject(state.activeProjectId);
         toast("Fluxo 2 concluído! Vídeo exportado com sucesso.", "ok");
@@ -765,7 +772,8 @@
     } catch (err) {
       toast(err.message, "error");
     } finally {
-      $("btn-run-flow2").disabled = false;
+      btn.disabled = false;
+      btn.textContent = origText;
     }
   }
 
@@ -1045,8 +1053,11 @@
     // Flow 2 form interactions
     const updateFlow2Visibility = () => {
       const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
-      $("montage-options").classList.toggle("hidden", mode !== "montage");
-      $("crossfade-dur-wrap").classList.toggle("hidden", $("f2-transition").value !== "crossfade");
+      const isMontage = mode === "montage";
+      const isCrossfade = isMontage && $("f2-transition").value === "crossfade";
+      $("montage-options").classList.toggle("hidden", !isMontage);
+      $("crossfade-dur-wrap").classList.toggle("hidden", !isCrossfade);
+      $("f2-crossfade-sec").disabled = !isCrossfade;
     };
     document.querySelectorAll('input[name="export_mode"]').forEach((r) => r.addEventListener("change", updateFlow2Visibility));
     $("f2-transition").addEventListener("change", updateFlow2Visibility);

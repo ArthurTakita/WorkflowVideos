@@ -85,3 +85,11 @@ def test_ollama_json_extractor():
     parsed = _extract_json_object(wrapped)
     assert parsed is not None
     assert parsed["grade"] == "B"
+
+
+def test_flow2_form_has_no_hidden_step_mismatch():
+    from pathlib import Path
+    html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+    assert 'id="flow2-form" class="form-stack" novalidate' in html
+    assert 'id="f2-crossfade-sec" type="number" step="0.05" min="0.1" max="1.5" value="0.35"' in html
+

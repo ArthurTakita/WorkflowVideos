@@ -135,35 +135,46 @@ def _cut_single_clip(
     v_args: list[str],
     has_audio: bool,
     normalize_audio: bool,
-) -> None:
+) -> str:
+    """Cut a single clip and return the actual encoder label used (falls back from NVENC to libx264 on error)."""
     dur = max(0.15, end - start)
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-ss",
-        f"{max(0.0, start):.3f}",
-        "-i",
-        str(video_path),
-        "-t",
-        f"{dur:.3f}",
-    ]
 
-    if encoder_label == "copy":
-        cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out_path)]
-    else:
-        cmd += v_args
-        if has_audio:
-            if normalize_audio:
-                cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
-            cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+    def _build_cmd(enc_label: str, enc_v_args: list[str]) -> list[str]:
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-ss",
+            f"{max(0.0, start):.3f}",
+            "-i",
+            str(video_path),
+            "-t",
+            f"{dur:.3f}",
+        ]
+        if enc_label == "copy":
+            cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out_path)]
         else:
-            cmd += ["-an"]
-        cmd += ["-movflags", "+faststart", str(out_path)]
+            cmd += enc_v_args
+            if has_audio:
+                if normalize_audio:
+                    cmd += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"]
+                cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+            else:
+                cmd += ["-an"]
+            cmd += ["-movflags", "+faststart", str(out_path)]
+        return cmd
 
-    _run_ffmpeg(cmd)
+    try:
+        _run_ffmpeg(_build_cmd(encoder_label, v_args))
+        return encoder_label
+    except RuntimeError:
+        if encoder_label == "h264_nvenc":
+            fb_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+            _run_ffmpeg(_build_cmd(fb_label, fb_args))
+            return fb_label
+        raise
 
 
 def run_flow2(
@@ -224,7 +235,7 @@ def run_flow2(
                 f"{_format_ts_slug(item.start)}-{_format_ts_slug(item.end)}.mp4"
             )
             out_file = out_dir / fname
-            _cut_single_clip(
+            encoder_label = _cut_single_clip(
                 ffmpeg=ffmpeg,
                 video_path=video_path,
                 start=item.start,
@@ -272,7 +283,7 @@ def run_flow2(
             emit(0.05, "Cortando trechos", f"Extraindo {total} trechos para montagem ({part_enc_label})...")
             for idx, item in enumerate(valid_items, start=1):
                 part_path = tmp_dir / f"part_{idx:03d}.mp4"
-                _cut_single_clip(
+                used_enc = _cut_single_clip(
                     ffmpeg=ffmpeg,
                     video_path=video_path,
                     start=item.start,
@@ -283,6 +294,9 @@ def run_flow2(
                     has_audio=project.video.has_audio,
                     normalize_audio=req.normalize_audio,
                 )
+                if used_enc != part_enc_label:
+                    part_enc_label, part_v_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                    encoder_label = used_enc
                 part_files.append(part_path)
                 actual_dur = max(0.2, item.end - item.start)
                 try:
@@ -300,17 +314,22 @@ def run_flow2(
                 emit(0.68, "Montando videoclipe", "Aplicando transições suaves (crossfade) entre trechos...")
                 min_part = min(part_durations)
                 fade_d = round(min(req.crossfade_sec, max(0.1, min_part * 0.4)), 3)
+                target_fps = max(24, min(60, int(round(project.video.fps or 30.0))))
 
-                cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
+                base_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
                 for pf in part_files:
-                    cmd += ["-i", str(pf)]
+                    base_cmd += ["-i", str(pf)]
 
                 filter_parts: list[str] = []
-                # Normalize PTS and fps per input so xfade never glitches
+                # Normalize FPS, timebase (AVTB) and PTS per input so xfade never fails on VFR/iPhone videos
                 for i in range(len(part_files)):
-                    filter_parts.append(f"[{i}:v]setpts=PTS-STARTPTS,format=yuv420p[v{i}]")
+                    filter_parts.append(
+                        f"[{i}:v]fps={target_fps},settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v{i}]"
+                    )
                     if project.video.has_audio:
-                        filter_parts.append(f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]")
+                        filter_parts.append(
+                            f"[{i}:a]aformat=sample_rates=48000:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{i}]"
+                        )
 
                 cur_v = "[v0]"
                 cur_a = "[a0]"
@@ -333,24 +352,33 @@ def run_flow2(
 
                     acc_dur = acc_dur + part_durations[i] - fade_d
 
-                cmd += ["-filter_complex", ";".join(filter_parts), "-map", "[vout]"]
+                base_cmd += ["-filter_complex", ";".join(filter_parts), "-map", "[vout]"]
                 if project.video.has_audio:
-                    cmd += ["-map", "[aout]"]
+                    base_cmd += ["-map", "[aout]"]
 
                 final_enc_label, final_v_args = _resolve_video_encoder(req.encoder, requires_reencode=True)
                 encoder_label = final_enc_label
-                cmd += final_v_args
-                if project.video.has_audio:
-                    cmd += ["-c:a", "aac", "-b:a", "192k"]
-                cmd += ["-movflags", "+faststart", str(final_path)]
-                _run_ffmpeg(cmd)
+
+                def _finish_cmd(v_codec_args: list[str]) -> list[str]:
+                    c = list(base_cmd) + v_codec_args
+                    if project.video.has_audio:
+                        c += ["-c:a", "aac", "-b:a", "192k"]
+                    c += ["-movflags", "+faststart", str(final_path)]
+                    return c
+
+                try:
+                    _run_ffmpeg(_finish_cmd(final_v_args))
+                except RuntimeError:
+                    if final_enc_label == "h264_nvenc":
+                        encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                        _run_ffmpeg(_finish_cmd(fb_args))
+                    else:
+                        raise
             else:
                 emit(0.68, "Montando videoclipe", "Concatenando trechos em corte seco...")
                 concat_file = tmp_dir / "concat.txt"
-                concat_lines = [
-                    "file '" + str(pf.resolve()).replace("'", "'\\''") + "'"
-                    for pf in part_files
-                ]
+                # Relative filenames avoid Windows backslash escaping issues in FFmpeg concat demuxer
+                concat_lines = [f"file '{pf.name}'" for pf in part_files]
                 concat_file.write_text("\n".join(concat_lines), encoding="utf-8")
 
                 cmd = [
