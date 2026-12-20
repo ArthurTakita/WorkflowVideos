@@ -129,6 +129,17 @@ def test_split_into_readable_subtitles_prevents_giant_captions():
         assert len(c.text) <= 76
 
 
+def test_whisper_worker_emit_preserves_portuguese_accents_as_ascii_json(capsys):
+    import json
+    from backend.whisper_worker import _emit
+
+    sample = "Quem é que tá na piscina? Ação, coração, avião!"
+    _emit({"type": "done", "text": sample})
+    raw = capsys.readouterr().out.strip()
+    assert raw.isascii()
+    assert json.loads(raw)["text"] == sample
+
+
 def test_vram_manager_endpoints(monkeypatch: pytest.MonkeyPatch):
     client = TestClient(app_mod.app)
 

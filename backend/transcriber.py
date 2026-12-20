@@ -386,9 +386,14 @@ def _run_whisper_subprocess(
         f"{duration:.3f}",
     ]
 
+    import os
+
+    worker_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
     proc = subprocess.Popen(
         cmd,
         cwd=str(BASE_DIR),
+        env=worker_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

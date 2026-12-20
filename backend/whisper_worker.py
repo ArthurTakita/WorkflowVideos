@@ -16,7 +16,8 @@ from typing import Any
 
 
 def _emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    # ensure_ascii=True guarantees pure ASCII JSON (\u00e9) immune to Windows cp1252 stdout encoding
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 
