@@ -21,7 +21,13 @@ from .storage import (
     exports_dir,
     get_project,
     load_selection,
+    load_transcript,
     utc_now_iso,
+)
+from .transcriber import (
+    entries_to_ass,
+    entries_to_srt,
+    slice_transcript_for_interval,
 )
 
 
@@ -112,17 +118,72 @@ def _resolve_video_encoder(requested: str, requires_reencode: bool) -> tuple[str
     ]
 
 
-def _run_ffmpeg(cmd: list[str]) -> None:
+def _run_ffmpeg(cmd: list[str], cwd: Optional[Path] = None) -> None:
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        cwd=str(cwd) if cwd else None,
         check=False,
     )
     if proc.returncode != 0:
         tail = "\n".join(proc.stderr.strip().splitlines()[-12:])
         raise RuntimeError(f"FFmpeg falhou ao processar vídeo:\n{tail}")
+
+
+def _mux_soft_subtitles(
+    ffmpeg: str,
+    video_in: Path,
+    srt_in: Path,
+    video_out: Path,
+    has_audio: bool,
+    lang_code: str = "por",
+) -> None:
+    """Mux an .srt file as a selectable mov_text subtitle stream without re-encoding video/audio."""
+    iso_map = {
+        "pt": "por",
+        "en": "eng",
+        "es": "spa",
+        "fr": "fre",
+        "de": "ger",
+        "it": "ita",
+        "ja": "jpn",
+    }
+    iso_lang = iso_map.get(lang_code.lower()[:2], "und")
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(video_in),
+        "-i",
+        str(srt_in),
+        "-map",
+        "0:v:0",
+    ]
+    if has_audio:
+        cmd += ["-map", "0:a:0?"]
+    cmd += [
+        "-map",
+        "1:0",
+        "-c:v",
+        "copy",
+    ]
+    if has_audio:
+        cmd += ["-c:a", "copy"]
+    cmd += [
+        "-c:s",
+        "mov_text",
+        "-metadata:s:s:0",
+        f"language={iso_lang}",
+        "-movflags",
+        "+faststart",
+        str(video_out),
+    ]
+    _run_ffmpeg(cmd)
 
 
 def _cut_single_clip(
@@ -135,6 +196,8 @@ def _cut_single_clip(
     v_args: list[str],
     has_audio: bool,
     normalize_audio: bool,
+    burn_ass_name: Optional[str] = None,
+    burn_cwd: Optional[Path] = None,
 ) -> str:
     """Cut a single clip and return the actual encoder label used (falls back from NVENC to libx264 on error)."""
     dur = max(0.15, end - start)
@@ -153,9 +216,11 @@ def _cut_single_clip(
             "-t",
             f"{dur:.3f}",
         ]
-        if enc_label == "copy":
+        if enc_label == "copy" and not burn_ass_name:
             cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(out_path)]
         else:
+            if burn_ass_name:
+                cmd += ["-vf", f"ass={burn_ass_name}"]
             cmd += enc_v_args
             if has_audio:
                 if normalize_audio:
@@ -167,12 +232,12 @@ def _cut_single_clip(
         return cmd
 
     try:
-        _run_ffmpeg(_build_cmd(encoder_label, v_args))
+        _run_ffmpeg(_build_cmd(encoder_label, v_args), cwd=burn_cwd)
         return encoder_label
     except RuntimeError:
         if encoder_label == "h264_nvenc":
             fb_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
-            _run_ffmpeg(_build_cmd(fb_label, fb_args))
+            _run_ffmpeg(_build_cmd(fb_label, fb_args), cwd=burn_cwd)
             return fb_label
         raise
 
@@ -186,7 +251,7 @@ def run_flow2(
     Execute Flow 2:
     - mode == "clips": export each selected segment as an individual mini-video.
     - mode == "montage": cut and assemble all selected segments into a single videoclip
-      (supports hard cuts or smooth crossfade transitions + optional audio normalization).
+      (supports hard cuts or smooth crossfade transitions + optional audio normalization + subtitles).
     """
     def emit(pct: float, stage: str, msg: str) -> None:
         if progress_cb:
@@ -209,12 +274,20 @@ def run_flow2(
     if not valid_items:
         raise ValueError("Nenhum trecho selecionado para exportar. Selecione ao menos um trecho.")
 
+    transcript = load_transcript(project_id) if (req.subtitle_mode != "none" or req.export_srt) else None
+    if req.subtitle_mode in ("burn", "soft") and (not transcript or not transcript.segments):
+        raise ValueError(
+            "Nenhuma transcrição disponível para este vídeo. Gere a transcrição na aba Legendas primeiro."
+        )
+    transcript_lang = transcript.detected_language if transcript else "pt"
+
     export_id = f"{req.mode}_{uuid.uuid4().hex[:8]}"
     out_dir = exports_dir(project_id) / export_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
     requires_reencode = (
         req.normalize_audio
+        or req.subtitle_mode == "burn"
         or (req.mode == "montage" and req.transition == "crossfade" and len(valid_items) > 1)
     )
     encoder_label, v_args = _resolve_video_encoder(req.encoder, requires_reencode=requires_reencode)
@@ -230,22 +303,68 @@ def run_flow2(
         emit(0.05, "Exportando mini-vídeos", f"Cortando {total} trechos ({encoder_label})...")
         total_dur = 0.0
         for idx, item in enumerate(valid_items, start=1):
-            fname = (
+            stem = (
                 f"{idx:02d}_{item.segment_id}_{item.grade}_"
-                f"{_format_ts_slug(item.start)}-{_format_ts_slug(item.end)}.mp4"
+                f"{_format_ts_slug(item.start)}-{_format_ts_slug(item.end)}"
             )
+            fname = f"{stem}.mp4"
             out_file = out_dir / fname
-            encoder_label = _cut_single_clip(
-                ffmpeg=ffmpeg,
-                video_path=video_path,
-                start=item.start,
-                end=item.end,
-                out_path=out_file,
-                encoder_label=encoder_label,
-                v_args=v_args,
-                has_audio=project.video.has_audio,
-                normalize_audio=req.normalize_audio,
+
+            clip_subs = (
+                slice_transcript_for_interval(transcript.segments, item.start, item.end, target_offset=0.0)
+                if transcript
+                else []
             )
+            ass_temp: Optional[Path] = None
+            if req.subtitle_mode == "burn" and clip_subs:
+                ass_temp = out_dir / f"_sub_{idx:03d}.ass"
+                ass_temp.write_text(entries_to_ass(clip_subs, req.subtitle_font_size), encoding="utf-8")
+
+            try:
+                raw_target = (out_dir / f"_raw_{fname}") if (req.subtitle_mode == "soft" and clip_subs) else out_file
+                encoder_label = _cut_single_clip(
+                    ffmpeg=ffmpeg,
+                    video_path=video_path,
+                    start=item.start,
+                    end=item.end,
+                    out_path=raw_target,
+                    encoder_label=encoder_label,
+                    v_args=v_args,
+                    has_audio=project.video.has_audio,
+                    normalize_audio=req.normalize_audio,
+                    burn_ass_name=ass_temp.name if ass_temp else None,
+                    burn_cwd=out_dir if ass_temp else None,
+                )
+            finally:
+                if ass_temp and ass_temp.exists():
+                    ass_temp.unlink(missing_ok=True)
+
+            srt_file: Optional[Path] = None
+            if clip_subs and (req.subtitle_mode == "soft" or req.export_srt):
+                srt_fname = f"{stem}.srt"
+                srt_file = out_dir / srt_fname
+                srt_file.write_text(entries_to_srt(clip_subs), encoding="utf-8")
+                artifacts.append(
+                    ExportArtifact(
+                        filename=srt_fname,
+                        path=str(srt_file),
+                        url=_artifact_url(srt_fname),
+                        size_bytes=srt_file.stat().st_size,
+                        kind="srt",
+                    )
+                )
+
+            if req.subtitle_mode == "soft" and clip_subs and srt_file:
+                _mux_soft_subtitles(
+                    ffmpeg=ffmpeg,
+                    video_in=raw_target,
+                    srt_in=srt_file,
+                    video_out=out_file,
+                    has_audio=project.video.has_audio,
+                    lang_code=transcript_lang,
+                )
+                raw_target.unlink(missing_ok=True)
+
             clip_dur = round(item.end - item.start, 3)
             try:
                 clip_dur = probe_video(out_file).duration or clip_dur
@@ -273,12 +392,14 @@ def run_flow2(
             part_files: list[Path] = []
             part_durations: list[float] = []
 
-            # For montage, re-encode parts cleanly unless pure copy+cut was explicitly requested
-            part_enc_label = encoder_label
-            part_v_args = v_args
-            if req.transition == "crossfade" and len(valid_items) > 1:
-                # Cut intermediate clips cleanly with uniform encoding before xfade
-                part_enc_label, part_v_args = _resolve_video_encoder(req.encoder, requires_reencode=True)
+            # For montage, cut clean parts first (subtitles are applied on the assembled timeline!)
+            part_enc_label, part_v_args = _resolve_video_encoder(
+                req.encoder,
+                requires_reencode=(
+                    req.normalize_audio
+                    or (req.transition == "crossfade" and len(valid_items) > 1)
+                ),
+            )
 
             emit(0.05, "Cortando trechos", f"Extraindo {total} trechos para montagem ({part_enc_label})...")
             for idx, item in enumerate(valid_items, start=1):
@@ -306,19 +427,98 @@ def run_flow2(
                 except Exception:
                     pass
                 part_durations.append(actual_dur)
-                emit(0.05 + (idx / total) * 0.55, "Cortando trechos", f"Trecho {idx}/{total} preparado.")
+                emit(0.05 + (idx / total) * 0.50, "Cortando trechos", f"Trecho {idx}/{total} preparado.")
 
-            if len(part_files) == 1:
-                shutil.move(str(part_files[0]), str(final_path))
-            elif req.transition == "crossfade":
-                emit(0.68, "Montando videoclipe", "Aplicando transições suaves (crossfade) entre trechos...")
+            # Compute synchronized subtitles for the assembled montage timeline
+            fade_d = 0.0
+            if req.transition == "crossfade" and len(part_files) > 1:
                 min_part = min(part_durations)
                 fade_d = round(min(req.crossfade_sec, max(0.1, min_part * 0.4)), 3)
+
+            montage_subs = []
+            if transcript and transcript.segments:
+                timeline_cursor = 0.0
+                for idx, item in enumerate(valid_items):
+                    sliced = slice_transcript_for_interval(
+                        transcript.segments,
+                        item.start,
+                        item.end,
+                        target_offset=timeline_cursor,
+                    )
+                    montage_subs.extend(sliced)
+                    step = part_durations[idx] - (fade_d if idx < len(valid_items) - 1 else 0.0)
+                    timeline_cursor += max(0.05, step)
+                for new_i, seg in enumerate(montage_subs, start=1):
+                    seg.id = new_i
+
+            burn_ass_file: Optional[Path] = None
+            if req.subtitle_mode == "burn" and montage_subs:
+                burn_ass_file = tmp_dir / "montage_subs.ass"
+                burn_ass_file.write_text(entries_to_ass(montage_subs, req.subtitle_font_size), encoding="utf-8")
+
+            montage_srt_file: Optional[Path] = None
+            if montage_subs and (req.subtitle_mode == "soft" or req.export_srt):
+                srt_fname = f"{base_name}_videoclipe.srt"
+                montage_srt_file = out_dir / srt_fname
+                montage_srt_file.write_text(entries_to_srt(montage_subs), encoding="utf-8")
+                artifacts.append(
+                    ExportArtifact(
+                        filename=srt_fname,
+                        path=str(montage_srt_file),
+                        url=_artifact_url(srt_fname),
+                        size_bytes=montage_srt_file.stat().st_size,
+                        kind="srt",
+                    )
+                )
+
+            assembled_video = (
+                tmp_dir / "assembled_pre_soft.mp4"
+                if (req.subtitle_mode == "soft" and montage_srt_file)
+                else final_path
+            )
+
+            if len(part_files) == 1:
+                if burn_ass_file:
+                    emit(0.72, "Queimando legendas", "Aplicando legendas no vídeo...")
+                    final_enc_label, final_v_args = _resolve_video_encoder(req.encoder, requires_reencode=True)
+                    encoder_label = final_enc_label
+
+                    def _burn_one_cmd(vc_args: list[str]) -> list[str]:
+                        c = [
+                            ffmpeg,
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-y",
+                            "-i",
+                            part_files[0].name,
+                            "-vf",
+                            f"ass={burn_ass_file.name}",
+                        ] + vc_args
+                        if project.video.has_audio:
+                            c += ["-c:a", "copy"]
+                        else:
+                            c += ["-an"]
+                        c += ["-movflags", "+faststart", str(assembled_video)]
+                        return c
+
+                    try:
+                        _run_ffmpeg(_burn_one_cmd(final_v_args), cwd=tmp_dir)
+                    except RuntimeError:
+                        if final_enc_label == "h264_nvenc":
+                            encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                            _run_ffmpeg(_burn_one_cmd(fb_args), cwd=tmp_dir)
+                        else:
+                            raise
+                else:
+                    shutil.move(str(part_files[0]), str(assembled_video))
+            elif req.transition == "crossfade":
+                emit(0.66, "Montando videoclipe", "Aplicando transições suaves (crossfade) entre trechos...")
                 target_fps = max(24, min(60, int(round(project.video.fps or 30.0))))
 
                 base_cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
                 for pf in part_files:
-                    base_cmd += ["-i", str(pf)]
+                    base_cmd += ["-i", pf.name]
 
                 filter_parts: list[str] = []
                 # Normalize FPS, timebase (AVTB) and PTS per input so xfade never fails on VFR/iPhone videos
@@ -337,20 +537,24 @@ def run_flow2(
 
                 for i in range(1, len(part_files)):
                     offset = max(0.05, round(acc_dur - fade_d, 3))
-                    next_v = f"[vx{i}]" if i < len(part_files) - 1 else "[vout]"
+                    is_last = i == len(part_files) - 1
+                    next_v = f"[vx{i}]" if (not is_last or burn_ass_file) else "[vout]"
                     filter_parts.append(
                         f"{cur_v}[v{i}]xfade=transition=fade:duration={fade_d:.3f}:offset={offset:.3f}{next_v}"
                     )
                     cur_v = next_v
 
                     if project.video.has_audio:
-                        next_a = f"[ax{i}]" if i < len(part_files) - 1 else "[aout]"
+                        next_a = f"[ax{i}]" if not is_last else "[aout]"
                         filter_parts.append(
                             f"{cur_a}[a{i}]acrossfade=d={fade_d:.3f}:c1=tri:c2=tri{next_a}"
                         )
                         cur_a = next_a
 
                     acc_dur = acc_dur + part_durations[i] - fade_d
+
+                if burn_ass_file:
+                    filter_parts.append(f"{cur_v}ass={burn_ass_file.name}[vout]")
 
                 base_cmd += ["-filter_complex", ";".join(filter_parts), "-map", "[vout]"]
                 if project.video.has_audio:
@@ -363,24 +567,25 @@ def run_flow2(
                     c = list(base_cmd) + v_codec_args
                     if project.video.has_audio:
                         c += ["-c:a", "aac", "-b:a", "192k"]
-                    c += ["-movflags", "+faststart", str(final_path)]
+                    c += ["-movflags", "+faststart", str(assembled_video)]
                     return c
 
                 try:
-                    _run_ffmpeg(_finish_cmd(final_v_args))
+                    _run_ffmpeg(_finish_cmd(final_v_args), cwd=tmp_dir)
                 except RuntimeError:
                     if final_enc_label == "h264_nvenc":
                         encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
-                        _run_ffmpeg(_finish_cmd(fb_args))
+                        _run_ffmpeg(_finish_cmd(fb_args), cwd=tmp_dir)
                     else:
                         raise
             else:
-                emit(0.68, "Montando videoclipe", "Concatenando trechos em corte seco...")
+                emit(0.66, "Montando videoclipe", "Concatenando trechos em corte seco...")
                 concat_file = tmp_dir / "concat.txt"
                 # Relative filenames avoid Windows backslash escaping issues in FFmpeg concat demuxer
                 concat_lines = [f"file '{pf.name}'" for pf in part_files]
                 concat_file.write_text("\n".join(concat_lines), encoding="utf-8")
 
+                concat_target = (tmp_dir / "concat_raw.mp4") if burn_ass_file else assembled_video
                 cmd = [
                     ffmpeg,
                     "-hide_banner",
@@ -392,14 +597,58 @@ def run_flow2(
                     "-safe",
                     "0",
                     "-i",
-                    str(concat_file),
+                    concat_file.name,
                     "-c",
                     "copy",
                     "-movflags",
                     "+faststart",
-                    str(final_path),
+                    str(concat_target),
                 ]
-                _run_ffmpeg(cmd)
+                _run_ffmpeg(cmd, cwd=tmp_dir)
+
+                if burn_ass_file:
+                    emit(0.80, "Queimando legendas", "Aplicando legendas sincronizadas no videoclipe...")
+                    final_enc_label, final_v_args = _resolve_video_encoder(req.encoder, requires_reencode=True)
+                    encoder_label = final_enc_label
+
+                    def _burn_concat_cmd(vc_args: list[str]) -> list[str]:
+                        c = [
+                            ffmpeg,
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-y",
+                            "-i",
+                            concat_target.name,
+                            "-vf",
+                            f"ass={burn_ass_file.name}",
+                        ] + vc_args
+                        if project.video.has_audio:
+                            c += ["-c:a", "copy"]
+                        else:
+                            c += ["-an"]
+                        c += ["-movflags", "+faststart", str(assembled_video)]
+                        return c
+
+                    try:
+                        _run_ffmpeg(_burn_concat_cmd(final_v_args), cwd=tmp_dir)
+                    except RuntimeError:
+                        if final_enc_label == "h264_nvenc":
+                            encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                            _run_ffmpeg(_burn_concat_cmd(fb_args), cwd=tmp_dir)
+                        else:
+                            raise
+
+            if req.subtitle_mode == "soft" and montage_srt_file:
+                emit(0.90, "Embutindo legenda", "Adicionando faixa de legenda selecionável (.srt)...")
+                _mux_soft_subtitles(
+                    ffmpeg=ffmpeg,
+                    video_in=assembled_video,
+                    srt_in=montage_srt_file,
+                    video_out=final_path,
+                    has_audio=project.video.has_audio,
+                    lang_code=transcript_lang,
+                )
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

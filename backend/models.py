@@ -10,7 +10,10 @@ AnalysisMode = Literal["fast", "ollama"]
 ExportMode = Literal["clips", "montage"]
 EncoderMode = Literal["auto", "nvenc", "cpu", "copy"]
 TransitionMode = Literal["cut", "crossfade"]
-JobKind = Literal["flow1", "flow2"]
+SubtitleMode = Literal["none", "burn", "soft"]
+WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3-turbo"]
+WhisperDevice = Literal["auto", "cuda", "cpu"]
+JobKind = Literal["flow1", "flow2", "transcribe"]
 JobState = Literal["queued", "running", "completed", "failed"]
 
 
@@ -108,6 +111,35 @@ class SegmentUpdatePayload(BaseModel):
     reason: Optional[str] = None
 
 
+class TranscriptSegment(BaseModel):
+    id: int
+    start: float
+    end: float
+    text: str
+
+
+class TranscriptResult(BaseModel):
+    project_id: str
+    created_at: str
+    requested_language: str
+    detected_language: str
+    language_probability: float = 0.0
+    model_size: str
+    device_used: str
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+
+
+class TranscribeRequest(BaseModel):
+    language: str = "pt"
+    model_size: WhisperModelSize = "small"
+    device: WhisperDevice = "auto"
+    unload_after: bool = False
+
+
+class TranscriptUpdatePayload(BaseModel):
+    segments: list[TranscriptSegment] = Field(default_factory=list)
+
+
 class Flow2Request(BaseModel):
     mode: ExportMode = "montage"
     encoder: EncoderMode = "auto"
@@ -116,6 +148,9 @@ class Flow2Request(BaseModel):
     normalize_audio: bool = False
     output_name: str = ""
     export_edl: bool = True
+    subtitle_mode: SubtitleMode = "none"
+    subtitle_font_size: int = Field(default=44, ge=22, le=80)
+    export_srt: bool = False
     items: Optional[list[SelectionItem]] = None
 
 
@@ -125,7 +160,7 @@ class ExportArtifact(BaseModel):
     url: str
     size_bytes: int
     duration: float = 0.0
-    kind: Literal["video", "edl", "manifest"] = "video"
+    kind: Literal["video", "edl", "srt", "manifest"] = "video"
 
 
 class ExportRecord(BaseModel):
@@ -153,6 +188,8 @@ class ProjectRecord(BaseModel):
     video: VideoMetadata
     has_signals_cache: bool = False
     has_analysis: bool = False
+    has_transcript: bool = False
+    transcript_language: Optional[str] = None
     selected_count: int = 0
     detected_style: Optional[ConcreteStyle] = None
     grade_counts: dict[str, int] = Field(default_factory=lambda: {"A": 0, "B": 0, "C": 0})

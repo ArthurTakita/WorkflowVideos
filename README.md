@@ -7,10 +7,14 @@ Pipeline **100% local e privado** (Windows 10 + GPU NVIDIA ou CPU) para curadori
    - Identifica automaticamente ou permite escolher o **estilo do vídeo**: `Automático`, `Viagem`, `Vlog`, `Gameplay` ou `Esportes/Ação`.
    - Gera **thumbnails**, **contact sheets** e **timestamps** classificados em **`A`**, **`B`** e **`C`**.
    - **Cache inteligente (`signals.json`):** você pode re-rodar o Fluxo 1 várias vezes (trocando estilo, critérios ou ativando IA local via Ollama) sem reprocessar o vídeo bruto.
-2. **Fluxo 2 — Corte e Montagem (FFmpeg + NVENC):**
+2. **Fluxo 2 — Corte, Legendas e Montagem (FFmpeg + NVENC):**
    - A partir dos trechos selecionados e ordenados na interface web, corta apenas o necessário do vídeo original em alta qualidade.
    - Exporta como **videoclipe único** (corte seco ou *crossfade* suave de vídeo+áudio) **ou** **vários mini-vídeos separados**.
+   - Aplica **legendas sincronizadas automaticamente** com os cortes (*Hardsub* queimado no vídeo ou *Softsub* selecionável + `.srt`).
    - Usa aceleração **GPU NVIDIA (`h264_nvenc`)** automaticamente quando disponível (ex.: RTX 3060 Ti), além de suportar cópia direta ultrarrápida (`-c copy`) e exportação de timeline **`.edl`** (DaVinci Resolve / Premiere).
+3. **Transcrição Local (Whisper) & Gerenciador de VRAM:**
+   - Gera transcrição local com `faster-whisper` (padrão **Português**, modo **Automático** e outros idiomas), com editor de texto e download `.srt`.
+   - Botão **VRAM / Modelos** no topo da interface mostra o uso de VRAM da GPU (`nvidia-smi`), modelos ativos no **Ollama** e no **Whisper**, permitindo descarregar individualmente ou **liberar toda a VRAM** em 1 clique.
 
 ---
 
@@ -33,7 +37,7 @@ Pipeline **100% local e privado** (Windows 10 + GPU NVIDIA ou CPU) para curadori
 
 ## Instalação e Execução (Windows 10)
 
-1. Execute **`setup_windows.bat`** (cria a `.venv` e instala todas as dependências).
+1. Execute **`setup_windows.bat`** (cria/atualiza a `.venv` e instala todas as dependências, incluindo `faster-whisper`).
 2. Execute **`run_windows.bat`** — o servidor local sobe e abre automaticamente **`http://127.0.0.1:8000`** no navegador.
 
 > **Linux / macOS:**
@@ -54,7 +58,9 @@ Pipeline **100% local e privado** (Windows 10 + GPU NVIDIA ou CPU) para curadori
    - Veja a **onda de áudio** colorida pelas notas e clique em qualquer ponto para dar preview exato do trecho no player.
    - Passe o mouse nas thumbnails para ver início/meio/fim de cada trecho.
    - Filtre por `Só A` ou `A + B`, ajuste notas ou timestamps (`in/out`) manualmente e marque os trechos que vão para a montagem.
-4. **Rodar Fluxo 2:** na aba **Fluxo 2 · Montar**, reordene os trechos selecionados, escolha **Videoclipe único** ou **Vários mini-vídeos**, e clique em **Gerar Vídeo**.
+4. **Legendas (opcional):** na aba **Legendas**, escolha o idioma (**Português** por padrão ou **Automático**), gere a transcrição, revise o texto se quiser e clique em **Usar no Fluxo 2**.
+5. **Rodar Fluxo 2:** na aba **Fluxo 2 · Montar**, reordene os trechos selecionados, escolha **Videoclipe único** ou **Vários mini-vídeos**, selecione o modo de legenda (*Queimar no vídeo* ou *Selecionável + .SRT*) e clique em **Gerar Vídeo**.
+6. **Liberar VRAM:** clique em **VRAM / Modelos** no canto superior direito para ver a memória usada na RTX 3060 Ti e descarregar modelos do Ollama ou Whisper.
 
 ---
 
@@ -67,9 +73,11 @@ workspace/
         ├── project.json      # Metadados do vídeo e histórico de exportações
         ├── signals.json      # Cache dos sinais de áudio + imagem (evita retrabalho)
         ├── analysis.json     # Trechos, timestamps, notas A/B/C e justificativas
+        ├── transcript.json   # Transcrição e timestamps editáveis (Whisper)
+        ├── transcript.srt    # Legenda completa em formato SRT
         ├── selection.json    # Lista ordenada de trechos escolhidos para o Fluxo 2
         ├── thumbs/           # Thumbnails e contact sheets (reutilizados por cache)
-        └── exports/          # Vídeos montados, mini-vídeos, .edl e export_manifest.json
+        └── exports/          # Vídeos montados, mini-vídeos, .srt, .edl e export_manifest.json
 ```
 
 ---

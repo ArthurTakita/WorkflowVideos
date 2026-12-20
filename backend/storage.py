@@ -15,6 +15,7 @@ from .models import (
     ExportRecord,
     ProjectRecord,
     SelectionPayload,
+    TranscriptResult,
     VideoMetadata,
 )
 
@@ -40,6 +41,10 @@ def thumbs_dir(project_id: str) -> Path:
 
 def exports_dir(project_id: str) -> Path:
     return project_dir(project_id) / "exports"
+
+
+def transcript_srt_path(project_id: str) -> Path:
+    return project_dir(project_id) / "transcript.srt"
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -83,6 +88,7 @@ def get_project(project_id: str) -> Optional[ProjectRecord]:
             return None
         record.has_signals_cache = (project_dir(project_id) / "signals.json").exists()
         record.has_analysis = (project_dir(project_id) / "analysis.json").exists()
+        record.has_transcript = (project_dir(project_id) / "transcript.json").exists()
         sel = load_selection(project_id)
         record.selected_count = len(sel.items)
         return record
@@ -189,3 +195,27 @@ def append_export_record(project_id: str, export_record: ExportRecord) -> None:
         rec.exports.insert(0, export_record)
         rec.exports = rec.exports[:30]
         save_project(rec)
+
+
+def load_transcript(project_id: str) -> Optional[TranscriptResult]:
+    tfile = project_dir(project_id) / "transcript.json"
+    if not tfile.exists():
+        return None
+    with _LOCK:
+        try:
+            data = json.loads(tfile.read_text(encoding="utf-8"))
+            return TranscriptResult.model_validate(data)
+        except Exception:
+            return None
+
+
+def save_transcript(project_id: str, transcript: TranscriptResult) -> TranscriptResult:
+    with _LOCK:
+        _atomic_write_json(project_dir(project_id) / "transcript.json", transcript.model_dump())
+        rec = get_project(project_id)
+        if rec:
+            rec.has_transcript = True
+            rec.transcript_language = transcript.detected_language
+            save_project(rec)
+    return transcript
+

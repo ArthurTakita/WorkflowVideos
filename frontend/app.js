@@ -3,10 +3,12 @@
 
   const state = {
     system: null,
+    aiMemory: null,
     projects: [],
     activeProjectId: null,
     activeProject: null,
     analysis: null,
+    transcript: null,
     selection: [], // [{segment_id, start, end, grade, note}]
     activeTab: "flow1",
     gradeFilter: "ALL",
@@ -116,9 +118,165 @@
           ? `Ollama rodando, mas falta um modelo de visão (ex.: ollama pull ${olInfo.recommended_model}).`
           : `Ollama não detectado em ${olInfo.base_url}. O Modo Rápido funciona normalmente.`;
       }
+      if (state.system.ai_memory) {
+        state.aiMemory = state.system.ai_memory;
+        updateVramBadge();
+      }
     } catch (err) {
       toast(`Falha ao verificar sistema: ${err.message}`, "error");
     }
+  }
+
+  function updateVramBadge() {
+    const badge = $("badge-vram-loaded");
+    const count = state.aiMemory?.total_loaded_count || 0;
+    badge.textContent = String(count);
+    badge.classList.toggle("hidden", count === 0);
+    badge.classList.toggle("accent", count > 0);
+  }
+
+  async function refreshAiMemory() {
+    try {
+      state.aiMemory = await api("/api/system/ai-memory");
+      updateVramBadge();
+      renderVramModal();
+    } catch (err) {
+      toast(`Erro ao ler status da VRAM: ${err.message}`, "error");
+    }
+  }
+
+  function openVramModal() {
+    $("modal-vram").classList.remove("hidden");
+    refreshAiMemory();
+  }
+
+  function closeVramModal() {
+    $("modal-vram").classList.add("hidden");
+  }
+
+  function renderVramModal() {
+    const mem = state.aiMemory;
+    if (!mem) return;
+
+    // 1. GPU section
+    const gpuSec = $("vram-gpu-section");
+    if (mem.gpu?.available && mem.gpu.gpus?.length) {
+      gpuSec.innerHTML =
+        `<div class="vram-section-title">GPU NVIDIA (VRAM)</div>` +
+        mem.gpu.gpus
+          .map(
+            (g) => `
+          <div>
+            <div class="row-between small" style="margin-bottom:6px">
+              <strong>${escapeHtml(g.name)}</strong>
+              <span class="mono">${(g.used_mb / 1024).toFixed(2)} GB / ${(g.total_mb / 1024).toFixed(2)} GB (${g.used_pct}%)</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width:${Math.min(100, g.used_pct)}%"></div>
+            </div>
+            <div class="small muted" style="margin-top:4px">Livre: ${(g.free_mb / 1024).toFixed(2)} GB · Uso GPU: ${g.utilization_pct}%</div>
+          </div>`
+          )
+          .join("");
+    } else {
+      gpuSec.innerHTML = `
+        <div class="vram-section-title">GPU NVIDIA (VRAM)</div>
+        <div class="small muted">nvidia-smi não detectado neste ambiente. No Windows 10 com sua RTX 3060 Ti o uso exato de VRAM aparece aqui automaticamente.</div>
+      `;
+    }
+
+    // 2. Ollama loaded models
+    const olSec = $("vram-ollama-section");
+    const olModels = mem.ollama?.loaded_models || [];
+    if (!mem.ollama?.available) {
+      olSec.innerHTML = `
+        <div class="vram-section-title">Ollama (Modelos na Memória)</div>
+        <div class="small muted">Ollama offline no momento.</div>
+      `;
+    } else if (!olModels.length) {
+      olSec.innerHTML = `
+        <div class="vram-section-title">Ollama (Modelos na Memória)</div>
+        <div class="small muted">Nenhum modelo Ollama carregado na VRAM agora.</div>
+      `;
+    } else {
+      olSec.innerHTML = `<div class="vram-section-title">Ollama (${olModels.length} carregado${olModels.length > 1 ? "s" : ""})</div>`;
+      olModels.forEach((m) => {
+        const row = document.createElement("div");
+        row.className = "vram-model-row";
+        row.innerHTML = `
+          <div>
+            <strong class="mono">${escapeHtml(m.name)}</strong>
+            <div class="small muted mono">VRAM: ${fmtBytes(m.size_vram_bytes)} (${m.vram_pct}%) · Total: ${fmtBytes(m.size_bytes)}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm btn-unload-ol">Descarregar</button>
+        `;
+        row.querySelector(".btn-unload-ol").addEventListener("click", async (ev) => {
+          const btn = ev.currentTarget;
+          btn.disabled = true;
+          btn.textContent = "Liberando...";
+          try {
+            const res = await api("/api/system/ai-memory/unload", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ target: "ollama", model: m.name }),
+            });
+            state.aiMemory = res.status;
+            updateVramBadge();
+            renderVramModal();
+            toast(`Modelo ${m.name} descarregado da VRAM!`, "ok");
+          } catch (err) {
+            toast(err.message, "error");
+            btn.disabled = false;
+            btn.textContent = "Descarregar";
+          }
+        });
+        olSec.appendChild(row);
+      });
+    }
+
+    // 3. Whisper loaded model
+    const whSec = $("vram-whisper-section");
+    const wh = mem.whisper;
+    if (!wh) {
+      whSec.innerHTML = `
+        <div class="vram-section-title">Whisper (Transcrição Local)</div>
+        <div class="small muted">Nenhum modelo Whisper carregado na memória agora.</div>
+      `;
+    } else {
+      whSec.innerHTML = `<div class="vram-section-title">Whisper (Transcrição Local)</div>`;
+      const row = document.createElement("div");
+      row.className = "vram-model-row";
+      row.innerHTML = `
+        <div>
+          <strong class="mono">faster-whisper · ${escapeHtml(wh.model_size)}</strong>
+          <div class="small muted mono">Dispositivo: ${escapeHtml(wh.device_label || wh.device)}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-unload-whisper">Descarregar</button>
+      `;
+      row.querySelector("#btn-unload-whisper").addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget;
+        btn.disabled = true;
+        btn.textContent = "Liberando...";
+        try {
+          const res = await api("/api/system/ai-memory/unload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ target: "whisper" }),
+          });
+          state.aiMemory = res.status;
+          updateVramBadge();
+          renderVramModal();
+          toast("Modelo Whisper descarregado da memória!", "ok");
+        } catch (err) {
+          toast(err.message, "error");
+          btn.disabled = false;
+          btn.textContent = "Descarregar";
+        }
+      });
+      whSec.appendChild(row);
+    }
+
+    $("btn-vram-unload-all").disabled = (mem.total_loaded_count || 0) === 0;
   }
 
   // ---------- Projects ----------
@@ -133,6 +291,7 @@
       state.activeProjectId = null;
       state.activeProject = null;
       state.analysis = null;
+      state.transcript = null;
       state.selection = [];
       $("empty-state").classList.remove("hidden");
       $("project-workspace").classList.add("hidden");
@@ -157,9 +316,10 @@
              <span style="color:var(--grade-a)">A:${gc.A || 0}</span>
              <span style="color:var(--grade-b)">B:${gc.B || 0}</span>
              <span style="color:var(--grade-c)">C:${gc.C || 0}</span>
+             ${proj.has_transcript ? `<span class="muted">· CC</span>` : ""}
              <span class="muted" style="margin-left:auto">${proj.selected_count || 0} sel.</span>
            </div>`
-        : `<div class="project-item-grades"><span class="muted">Aguardando Fluxo 1</span></div>`;
+        : `<div class="project-item-grades"><span class="muted">${proj.has_transcript ? "Legenda pronta" : "Aguardando Fluxo 1"}</span></div>`;
 
       btn.innerHTML = `
         <div class="project-item-title">${escapeHtml(proj.name)}</div>
@@ -179,6 +339,7 @@
     state.activeProjectId = projectId;
     state.activeProject = data.project;
     state.analysis = data.analysis;
+    state.transcript = data.transcript || null;
     state.selection = data.selection?.items || [];
     state.playingSegment = null;
 
@@ -210,6 +371,7 @@
     updateNavBadges();
     renderFlow1Summary();
     renderCuratePanel();
+    renderSubtitlesPanel();
     renderFlow2Panel();
   }
 
@@ -218,6 +380,11 @@
     const bCurate = $("badge-curate-count");
     bCurate.textContent = String(segCount);
     bCurate.classList.toggle("hidden", segCount === 0);
+
+    const subCount = state.transcript?.segments?.length || 0;
+    const bSub = $("badge-sub-count");
+    bSub.textContent = String(subCount);
+    bSub.classList.toggle("hidden", subCount === 0);
 
     const selCount = state.selection.length;
     const bSel = $("badge-selected-count");
@@ -232,6 +399,7 @@
     });
     $("panel-flow1").classList.toggle("hidden", tabName !== "flow1");
     $("panel-curate").classList.toggle("hidden", tabName !== "curate");
+    $("panel-subtitles").classList.toggle("hidden", tabName !== "subtitles");
     $("panel-flow2").classList.toggle("hidden", tabName !== "flow2");
 
     if (tabName === "curate") {
@@ -299,6 +467,7 @@
       });
       await pollJob(job.job_id, async () => {
         await loadProjects(state.activeProjectId);
+        await refreshAiMemory();
         toast("Fluxo 1 concluído! Trechos classificados em A / B / C.", "ok");
         switchTab("curate");
       });
@@ -618,12 +787,135 @@
     }
   }
 
+  // ---------- Subtitles / Transcription Panel ----------
+  function renderSubtitlesPanel() {
+    const tr = state.transcript;
+    const list = $("transcript-editor-list");
+    const metaBox = $("transcript-meta-box");
+    const dlBtn = $("btn-download-srt");
+    const saveBtn = $("btn-save-transcript");
+    const goFlow2Btn = $("btn-sub-to-flow2");
+
+    if (!tr || !tr.segments?.length) {
+      $("tr-seg-count").textContent = "0";
+      metaBox.classList.add("hidden");
+      dlBtn.classList.add("hidden");
+      saveBtn.classList.add("hidden");
+      goFlow2Btn.classList.add("hidden");
+      list.innerHTML = `<div class="empty-hint">Nenhuma transcrição gerada para este vídeo ainda. Selecione o idioma ao lado e clique em <strong>Gerar Transcrição do Vídeo</strong>.</div>`;
+      return;
+    }
+
+    $("tr-seg-count").textContent = String(tr.segments.length);
+    metaBox.classList.remove("hidden");
+    metaBox.innerHTML = `
+      <div><strong>Idioma detectado:</strong> <span class="mono">${escapeHtml(tr.detected_language)}</span>${tr.language_probability ? ` (${Math.round(tr.language_probability * 100)}%)` : ""}</div>
+      <div><strong>Modelo:</strong> <span class="mono">${escapeHtml(tr.model_size)}</span> · ${escapeHtml(tr.device_used)}</div>
+    `;
+
+    dlBtn.href = `/api/projects/${state.activeProjectId}/transcript.srt`;
+    dlBtn.classList.remove("hidden");
+    saveBtn.classList.remove("hidden");
+    goFlow2Btn.classList.remove("hidden");
+
+    list.innerHTML = "";
+    tr.segments.forEach((seg, idx) => {
+      const row = document.createElement("div");
+      row.className = "transcript-row";
+      row.innerHTML = `
+        <button type="button" class="transcript-time-btn" title="Ir para este trecho no player">
+          ${fmtTime(seg.start)} → ${fmtTime(seg.end)}
+        </button>
+        <input type="text" class="transcript-text-input" value="${escapeHtml(seg.text)}" aria-label="Legenda ${idx + 1}" />
+        <button type="button" class="btn btn-ghost btn-sm danger-text btn-del-cue" title="Remover fala">✕</button>
+      `;
+
+      row.querySelector(".transcript-time-btn").addEventListener("click", () => {
+        switchTab("curate");
+        playSegment({ id: `fala_${idx + 1}`, start: seg.start, end: seg.end, grade: "A" });
+      });
+
+      row.querySelector(".transcript-text-input").addEventListener("input", (ev) => {
+        seg.text = ev.target.value;
+      });
+
+      row.querySelector(".btn-del-cue").addEventListener("click", () => {
+        tr.segments.splice(idx, 1);
+        renderSubtitlesPanel();
+        updateNavBadges();
+      });
+
+      list.appendChild(row);
+    });
+  }
+
+  async function submitTranscribe(e) {
+    e.preventDefault();
+    if (!state.activeProjectId) return;
+
+    const payload = {
+      language: $("tr-language").value || "pt",
+      model_size: $("tr-model").value || "small",
+      device: $("tr-device").value || "auto",
+      unload_after: $("tr-unload-after").checked,
+    };
+
+    const btn = $("btn-run-transcribe");
+    const origText = btn.textContent;
+    try {
+      btn.disabled = true;
+      btn.textContent = "Transcrevendo áudio...";
+      const job = await api(`/api/projects/${state.activeProjectId}/transcribe`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      $("job-banner").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      await pollJob(job.job_id, async () => {
+        await loadProjects(state.activeProjectId);
+        await refreshAiMemory();
+        toast("Transcrição concluída! Você pode revisar ou aplicar como legenda no Fluxo 2.", "ok");
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  async function saveTranscriptEdits() {
+    if (!state.activeProjectId || !state.transcript) return;
+    try {
+      const res = await api(`/api/projects/${state.activeProjectId}/transcript`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ segments: state.transcript.segments }),
+      });
+      state.transcript = res.transcript;
+      renderSubtitlesPanel();
+      renderFlow2Panel();
+      toast("Legendas salvas e .SRT atualizado!", "ok");
+    } catch (err) {
+      toast(`Erro ao salvar legendas: ${err.message}`, "error");
+    }
+  }
+
   // ---------- Flow 2 Panel ----------
   function renderFlow2Panel() {
     const queue = $("selection-queue");
     $("f2-sel-count").textContent = String(state.selection.length);
     const totalDur = state.selection.reduce((acc, it) => acc + Math.max(0, it.end - it.start), 0);
     $("f2-total-dur").textContent = fmtTime(totalDur);
+
+    // Subtitle status hint inside Flow 2
+    const subHint = $("f2-sub-status-hint");
+    if (state.transcript?.segments?.length) {
+      subHint.innerHTML = `<span style="color:var(--ok)">✓ Transcrição pronta (${state.transcript.segments.length} falas · ${escapeHtml(state.transcript.detected_language)}). Os tempos serão sincronizados automaticamente com os cortes.</span>`;
+    } else {
+      subHint.innerHTML = `Nenhuma transcrição gerada ainda. <button type="button" class="link-btn" id="btn-inline-goto-sub">Gerar transcrição na aba Legendas</button>`;
+      subHint.querySelector("#btn-inline-goto-sub")?.addEventListener("click", () => switchTab("subtitles"));
+    }
 
     queue.innerHTML = "";
     if (!state.selection.length) {
@@ -742,6 +1034,13 @@
     const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
     const rawCrossfade = parseFloat(String($("f2-crossfade-sec").value || "0.35").replace(",", "."));
     const crossfadeSec = Number.isFinite(rawCrossfade) ? Math.min(2.0, Math.max(0.1, rawCrossfade)) : 0.35;
+    const subMode = $("f2-subtitle-mode").value || "none";
+
+    if ((subMode === "burn" || subMode === "soft") && !(state.transcript?.segments?.length)) {
+      toast("Gere a transcrição na aba Legendas antes de incluir legendas no vídeo.", "error");
+      switchTab("subtitles");
+      return;
+    }
 
     const payload = {
       mode,
@@ -751,6 +1050,9 @@
       normalize_audio: $("f2-normalize-audio").checked,
       output_name: $("f2-output-name").value.trim(),
       export_edl: $("f2-export-edl").checked,
+      subtitle_mode: subMode,
+      subtitle_font_size: parseInt($("f2-sub-font-size").value, 10) || 44,
+      export_srt: $("f2-export-srt").checked,
       items: state.selection,
     };
 
@@ -1050,6 +1352,47 @@
       if (state.activeTab === "curate") drawWaveform();
     });
 
+    // VRAM Manager modal
+    $("btn-vram-modal").addEventListener("click", openVramModal);
+    $("btn-close-vram").addEventListener("click", closeVramModal);
+    $("modal-vram").addEventListener("click", (e) => {
+      if (e.target.id === "modal-vram") closeVramModal();
+    });
+    $("btn-vram-refresh").addEventListener("click", refreshAiMemory);
+    $("btn-vram-unload-all").addEventListener("click", async () => {
+      const btn = $("btn-vram-unload-all");
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "Descarregando modelos...";
+      try {
+        const res = await api("/api/system/ai-memory/unload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target: "all" }),
+        });
+        state.aiMemory = res.status;
+        updateVramBadge();
+        renderVramModal();
+        toast("Todos os modelos de IA foram descarregados da VRAM!", "ok");
+      } catch (err) {
+        toast(err.message, "error");
+      } finally {
+        btn.textContent = orig;
+        btn.disabled = (state.aiMemory?.total_loaded_count || 0) === 0;
+      }
+    });
+
+    // Subtitles / Transcription interactions
+    $("transcribe-form").addEventListener("submit", submitTranscribe);
+    $("btn-save-transcript").addEventListener("click", saveTranscriptEdits);
+    $("btn-sub-to-flow2").addEventListener("click", () => {
+      if ($("f2-subtitle-mode").value === "none") {
+        $("f2-subtitle-mode").value = "burn";
+        updateFlow2Visibility();
+      }
+      switchTab("flow2");
+    });
+
     // Flow 2 form interactions
     const updateFlow2Visibility = () => {
       const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
@@ -1058,9 +1401,14 @@
       $("montage-options").classList.toggle("hidden", !isMontage);
       $("crossfade-dur-wrap").classList.toggle("hidden", !isCrossfade);
       $("f2-crossfade-sec").disabled = !isCrossfade;
+
+      const isBurn = $("f2-subtitle-mode").value === "burn";
+      $("f2-sub-font-wrap").classList.toggle("hidden", !isBurn);
     };
     document.querySelectorAll('input[name="export_mode"]').forEach((r) => r.addEventListener("change", updateFlow2Visibility));
     $("f2-transition").addEventListener("change", updateFlow2Visibility);
+    $("f2-subtitle-mode").addEventListener("change", updateFlow2Visibility);
+    $("f2-sub-font-size").addEventListener("input", (e) => ($("f2-sub-font-val").textContent = e.target.value));
     updateFlow2Visibility();
 
     $("flow2-form").addEventListener("submit", submitFlow2);

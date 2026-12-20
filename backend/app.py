@@ -34,6 +34,8 @@ from .models import (
     ProjectCreateLocalRequest,
     SegmentUpdatePayload,
     SelectionPayload,
+    TranscribeRequest,
+    TranscriptUpdatePayload,
 )
 from .ollama_classifier import get_ollama_status
 from .presets import list_presets_payload
@@ -45,10 +47,26 @@ from .storage import (
     list_projects,
     load_analysis,
     load_selection,
+    load_transcript,
     save_analysis,
     save_selection,
+    save_transcript,
     thumbs_dir,
+    transcript_srt_path,
     utc_now_iso,
+)
+from .transcriber import (
+    SUPPORTED_LANGUAGES,
+    WHISPER_MODELS,
+    entries_to_srt,
+    is_faster_whisper_installed,
+    run_transcription,
+    unload_whisper_model,
+)
+from .vram_manager import (
+    get_ai_memory_status,
+    unload_all_models,
+    unload_ollama_model,
 )
 
 ensure_workspace_dirs()
@@ -144,6 +162,7 @@ def system_status() -> dict[str, Any]:
     ffprobe_path = find_ffprobe()
     nvenc = check_nvenc_available() if ffmpeg_path else False
     ollama = get_ollama_status()
+    ai_memory = get_ai_memory_status()
     return {
         "os": platform.system(),
         "os_release": platform.release(),
@@ -151,9 +170,37 @@ def system_status() -> dict[str, Any]:
         "ffmpeg_available": bool(ffmpeg_path and ffprobe_path),
         "ffmpeg_path": ffmpeg_path,
         "nvenc_available": nvenc,
+        "whisper_available": is_faster_whisper_installed(),
+        "languages": SUPPORTED_LANGUAGES,
+        "whisper_models": WHISPER_MODELS,
         "ollama": ollama,
+        "ai_memory": ai_memory,
         "presets": list_presets_payload(),
     }
+
+
+@app.get("/api/system/ai-memory")
+def api_get_ai_memory() -> dict[str, Any]:
+    return get_ai_memory_status()
+
+
+@app.post("/api/system/ai-memory/unload")
+def api_unload_ai_memory(payload: dict[str, Any]) -> dict[str, Any]:
+    target = str(payload.get("target", "all")).strip().lower()
+    if target == "all":
+        return unload_all_models()
+    if target == "whisper":
+        res = unload_whisper_model()
+        return {"ok": True, "unloaded": res.get("unloaded"), "status": get_ai_memory_status()}
+    if target == "ollama":
+        model = str(payload.get("model", "")).strip()
+        if not model:
+            raise HTTPException(status_code=400, detail="Informe o nome do modelo Ollama para descarregar.")
+        res = unload_ollama_model(model)
+        if not res.get("ok"):
+            raise HTTPException(status_code=502, detail=res.get("error") or "Falha ao descarregar modelo Ollama.")
+        return {"ok": True, "model": model, "status": get_ai_memory_status()}
+    raise HTTPException(status_code=400, detail=f"Alvo inválido para descarga: {target}")
 
 
 @app.get("/api/fs/browse")
@@ -311,10 +358,12 @@ def api_get_project(project_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
     analysis = load_analysis(project_id)
     selection = load_selection(project_id)
+    transcript = load_transcript(project_id)
     return {
         "project": rec.model_dump(),
         "analysis": analysis.model_dump() if analysis else None,
         "selection": selection.model_dump(),
+        "transcript": transcript.model_dump() if transcript else None,
     }
 
 
@@ -482,6 +531,76 @@ def api_save_selection(project_id: str, payload: SelectionPayload) -> dict[str, 
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
     saved = save_selection(project_id, payload)
     return saved.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Transcription & Subtitles Endpoints
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/projects/{project_id}/transcript")
+def api_get_transcript(project_id: str) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    tr = load_transcript(project_id)
+    return {"transcript": tr.model_dump() if tr else None}
+
+
+@app.post("/api/projects/{project_id}/transcribe")
+def api_start_transcription(project_id: str, req: TranscribeRequest) -> dict[str, Any]:
+    rec = get_project(project_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    if not rec.video.has_audio:
+        raise HTTPException(status_code=400, detail="Este vídeo não possui faixa de áudio para transcrever.")
+
+    def _work(cb: Callable[[float, str, str], None]) -> dict[str, Any]:
+        res = run_transcription(project_id=project_id, req=req, progress_cb=cb)
+        return {
+            "detected_language": res.detected_language,
+            "segment_count": len(res.segments),
+            "device_used": res.device_used,
+            "model_size": res.model_size,
+        }
+
+    job = _launch_background_job(project_id, "transcribe", _work)
+    return job.model_dump()
+
+
+@app.put("/api/projects/{project_id}/transcript")
+def api_update_transcript(project_id: str, payload: TranscriptUpdatePayload) -> dict[str, Any]:
+    tr = load_transcript(project_id)
+    if not tr:
+        raise HTTPException(status_code=404, detail="Transcrição ainda não foi gerada para este projeto.")
+
+    cleaned = []
+    for idx, seg in enumerate(payload.segments, start=1):
+        text = seg.text.strip()
+        if not text:
+            continue
+        start = round(max(0.0, seg.start), 3)
+        end = round(max(start + 0.12, seg.end), 3)
+        cleaned.append(seg.model_copy(update={"id": idx, "start": start, "end": end, "text": text}))
+
+    tr.segments = cleaned
+    save_transcript(project_id, tr)
+    transcript_srt_path(project_id).write_text(entries_to_srt(cleaned), encoding="utf-8")
+    return {"transcript": tr.model_dump()}
+
+
+@app.get("/api/projects/{project_id}/transcript.srt")
+def api_download_transcript_srt(project_id: str):
+    rec = get_project(project_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+    srt_path = transcript_srt_path(project_id)
+    if not srt_path.exists():
+        tr = load_transcript(project_id)
+        if not tr:
+            raise HTTPException(status_code=404, detail="Transcrição não encontrada.")
+        srt_path.write_text(entries_to_srt(tr.segments), encoding="utf-8")
+    safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in rec.name)[:48] or "legenda"
+    return FileResponse(str(srt_path), media_type="application/x-subrip", filename=f"{safe_stem}.srt")
 
 
 @app.post("/api/projects/{project_id}/flow2")

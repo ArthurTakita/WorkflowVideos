@@ -37,8 +37,13 @@
           <span>Curadoria A/B/C</span>
           <span id="badge-curate-count" class="tab-count hidden">0</span>
         </button>
-        <button id="tab-flow2" class="step-tab" data-tab="flow2" type="button">
+        <button id="tab-subtitles" class="step-tab" data-tab="subtitles" type="button">
           <span class="step-num">3</span>
+          <span>Legendas</span>
+          <span id="badge-sub-count" class="tab-count hidden">0</span>
+        </button>
+        <button id="tab-flow2" class="step-tab" data-tab="flow2" type="button">
+          <span class="step-num">4</span>
           <span>Fluxo 2 · Montar</span>
           <span id="badge-selected-count" class="tab-count accent hidden">0</span>
         </button>
@@ -48,6 +53,10 @@
         <span class="sys-item" id="sys-ffmpeg"><i class="dot"></i>FFmpeg</span>
         <span class="sys-item" id="sys-gpu"><i class="dot"></i>GPU</span>
         <span class="sys-item" id="sys-ollama"><i class="dot"></i>Ollama</span>
+        <button id="btn-vram-modal" class="btn btn-secondary btn-sm vram-trigger" type="button" title="Visualizar e descarregar modelos de IA da VRAM">
+          <span>VRAM / Modelos</span>
+          <span id="badge-vram-loaded" class="tab-count hidden">0</span>
+        </button>
       </div>
     </header>
 
@@ -288,7 +297,89 @@
             </div>
           </section>
 
-          <!-- ==================== PANEL 3: FLOW 2 ==================== -->
+          <!-- ==================== PANEL 3: SUBTITLES / TRANSCRIPTION ==================== -->
+          <section id="panel-subtitles" class="stage-panel hidden">
+            <div class="panel-grid-subtitles">
+              <!-- Left: Transcribe Settings -->
+              <div class="surface-box">
+                <div class="box-header">
+                  <h3>Gerar Transcrição Local (Whisper)</h3>
+                  <p class="muted">Transcreve o áudio localmente sem enviar nada para a nuvem. Depois você pode editar e colocar como legenda no Fluxo 2.</p>
+                </div>
+
+                <form id="transcribe-form" class="form-stack" novalidate>
+                  <div class="field">
+                    <label for="tr-language">Idioma do áudio</label>
+                    <select id="tr-language">
+                      <option value="pt" selected>Português (Padrão)</option>
+                      <option value="auto">Automático (Detectar idioma)</option>
+                      <option value="en">Inglês</option>
+                      <option value="es">Espanhol</option>
+                      <option value="fr">Francês</option>
+                      <option value="de">Alemão</option>
+                      <option value="it">Italiano</option>
+                      <option value="ja">Japonês</option>
+                    </select>
+                  </div>
+
+                  <div class="field">
+                    <label for="tr-model">Modelo Whisper local</label>
+                    <select id="tr-model">
+                      <option value="tiny">Tiny (~75 MB · Ultrarrápido)</option>
+                      <option value="base">Base (~145 MB · Muito rápido)</option>
+                      <option value="small" selected>Small (~480 MB · Recomendado para Português)</option>
+                      <option value="medium">Medium (~1.5 GB · Alta precisão na RTX 3060 Ti)</option>
+                      <option value="large-v3-turbo">Large v3 Turbo (~1.6 GB · Máxima precisão)</option>
+                    </select>
+                    <small class="field-help">Na 1ª execução o modelo é baixado automaticamente para cache local.</small>
+                  </div>
+
+                  <div class="field">
+                    <label for="tr-device">Processamento</label>
+                    <select id="tr-device">
+                      <option value="auto" selected>Automático (GPU CUDA se disponível, senão CPU)</option>
+                      <option value="cuda">GPU NVIDIA (CUDA float16)</option>
+                      <option value="cpu">CPU (int8 · zero uso de VRAM)</option>
+                    </select>
+                  </div>
+
+                  <label class="checkbox-row">
+                    <input id="tr-unload-after" type="checkbox" checked />
+                    <span>Descarregar modelo da VRAM automaticamente ao concluir</span>
+                  </label>
+
+                  <div class="form-actions">
+                    <button id="btn-run-transcribe" class="btn btn-primary btn-lg" type="submit">
+                      Gerar Transcrição do Vídeo
+                    </button>
+                  </div>
+                </form>
+
+                <div id="transcript-meta-box" class="transcript-meta-box hidden"></div>
+              </div>
+
+              <!-- Right: Transcript Editor -->
+              <div class="surface-box">
+                <div class="box-header row-between">
+                  <div>
+                    <h3>Legendas &amp; Transcrição (<span id="tr-seg-count">0</span>)</h3>
+                    <p class="muted">Revise o texto se quiser e clique em salvar. No Fluxo 2, os tempos são ressincronizados automaticamente com os cortes.</p>
+                  </div>
+                  <div class="sub-toolbar">
+                    <a id="btn-download-srt" class="btn btn-secondary btn-sm hidden" href="#" download>Baixar .SRT</a>
+                    <button id="btn-save-transcript" class="btn btn-secondary btn-sm hidden" type="button">Salvar edições</button>
+                    <button id="btn-sub-to-flow2" class="btn btn-primary btn-sm hidden" type="button">Usar no Fluxo 2 →</button>
+                  </div>
+                </div>
+
+                <div id="transcript-editor-list" class="transcript-list">
+                  <div class="empty-hint">Nenhuma transcrição gerada para este vídeo ainda. Selecione o idioma ao lado e clique em <strong>Gerar Transcrição do Vídeo</strong>.</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== PANEL 4: FLOW 2 ==================== -->
           <section id="panel-flow2" class="stage-panel hidden">
             <div class="panel-grid-flow2">
               <!-- Left: Selected Queue -->
@@ -351,6 +442,22 @@
 
                     <div class="field-row-2">
                       <div class="field">
+                        <label for="f2-subtitle-mode">Legendas no vídeo</label>
+                        <select id="f2-subtitle-mode">
+                          <option value="none">Sem legenda</option>
+                          <option value="burn">Queimar legenda no vídeo (Hardsub)</option>
+                          <option value="soft">Legenda selecionável no MP4 + .SRT (Softsub)</option>
+                        </select>
+                      </div>
+                      <div class="field" id="f2-sub-font-wrap">
+                        <label for="f2-sub-font-size">Tamanho da legenda (<span id="f2-sub-font-val">44</span>px)</label>
+                        <input id="f2-sub-font-size" type="range" min="26" max="68" step="2" value="44" />
+                      </div>
+                    </div>
+                    <div id="f2-sub-status-hint" class="small muted"></div>
+
+                    <div class="field-row-2">
+                      <div class="field">
                         <label for="f2-encoder">Codificador (FFmpeg)</label>
                         <select id="f2-encoder">
                           <option value="auto">Automático (NVENC RTX se disponível)</option>
@@ -369,6 +476,10 @@
                       <label class="checkbox-row">
                         <input id="f2-normalize-audio" type="checkbox" />
                         <span>Normalizar volume do áudio (loudnorm -14 LUFS)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="f2-export-srt" type="checkbox" />
+                        <span>Salvar arquivo <code>.srt</code> sincronizado junto com o vídeo</span>
                       </label>
                       <label class="checkbox-row">
                         <input id="f2-export-edl" type="checkbox" checked />
@@ -397,6 +508,30 @@
           </section>
         </div>
       </main>
+    </div>
+  </div>
+
+  <!-- Modal: VRAM & Loaded AI Models Manager -->
+  <div id="modal-vram" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-vram-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="modal-vram-title">Gerenciador de VRAM &amp; Modelos de IA</h3>
+          <span class="muted small">Visualize modelos ativos na memória e descarregue para liberar sua GPU</span>
+        </div>
+        <button id="btn-close-vram" class="btn btn-ghost btn-sm" type="button" aria-label="Fechar">✕</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="vram-gpu-section" class="vram-section"></div>
+        <div id="vram-ollama-section" class="vram-section"></div>
+        <div id="vram-whisper-section" class="vram-section"></div>
+
+        <div class="vram-footer">
+          <button id="btn-vram-refresh" class="btn btn-secondary" type="button">Atualizar status</button>
+          <button id="btn-vram-unload-all" class="btn btn-primary" type="button">Descarregar todos os modelos (Liberar VRAM)</button>
+        </div>
+      </div>
     </div>
   </div>
 
