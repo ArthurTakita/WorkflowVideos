@@ -342,3 +342,47 @@ def test_transcription_cuda_fallback_cancel_and_flow2_subtitles_e2e(
     soft_srts = [a for a in soft_job["result"]["artifacts"] if a["kind"] == "srt"]
     assert len(soft_vids) == 2
     assert len(soft_srts) == 2
+
+    # 6. Clear selection completely and run Flow 2 in FULL_VIDEO mode (burn + softsub without any cuts!)
+    client.put(f"/api/projects/{proj_id}/selection", json={"items": []})
+
+    full_burn = _wait_job(
+        client,
+        client.post(
+            f"/api/projects/{proj_id}/flow2",
+            json={
+                "mode": "full_video",
+                "encoder": "cpu",
+                "subtitle_mode": "burn",
+                "subtitle_font_size": 44,
+                "export_srt": True,
+                "output_name": "inteiro_hardsub",
+            },
+        ).json()["job_id"],
+    )
+    assert full_burn["status"] == "completed", full_burn.get("error")
+    fb_vids = [a for a in full_burn["result"]["artifacts"] if a["kind"] == "video"]
+    fb_srts = [a for a in full_burn["result"]["artifacts"] if a["kind"] == "srt"]
+    assert len(fb_vids) == 1
+    assert len(fb_srts) == 1
+    assert probe_video(fb_vids[0]["path"]).duration >= 6.8
+
+    full_soft = _wait_job(
+        client,
+        client.post(
+            f"/api/projects/{proj_id}/flow2",
+            json={
+                "mode": "full_video",
+                "encoder": "cpu",
+                "subtitle_mode": "soft",
+                "output_name": "inteiro_softsub",
+            },
+        ).json()["job_id"],
+    )
+    assert full_soft["status"] == "completed", full_soft.get("error")
+    fs_vids = [a for a in full_soft["result"]["artifacts"] if a["kind"] == "video"]
+    fs_srts = [a for a in full_soft["result"]["artifacts"] if a["kind"] == "srt"]
+    assert len(fs_vids) == 1
+    assert len(fs_srts) == 1
+    assert probe_video(fs_vids[0]["path"]).duration >= 6.8
+

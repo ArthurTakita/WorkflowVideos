@@ -271,7 +271,7 @@ def run_flow2(
 
     items = req.items if req.items is not None else load_selection(project_id).items
     valid_items = [it for it in items if it.end - it.start >= 0.2]
-    if not valid_items:
+    if req.mode != "full_video" and not valid_items:
         raise ValueError("Nenhum trecho selecionado para exportar. Selecione ao menos um trecho.")
 
     transcript = load_transcript(project_id) if (req.subtitle_mode != "none" or req.export_srt) else None
@@ -299,7 +299,154 @@ def run_flow2(
     def _artifact_url(fname: str) -> str:
         return f"/api/projects/{project_id}/exports/{export_id}/{fname}"
 
-    if req.mode == "clips":
+    if req.mode == "full_video":
+        suffix = "_legendado" if req.subtitle_mode != "none" else "_completo"
+        final_fname = f"{base_name}{suffix}.mp4"
+        final_path = out_dir / final_fname
+        full_subs = list(transcript.segments) if transcript else []
+
+        srt_file: Optional[Path] = None
+        if full_subs and (req.subtitle_mode == "soft" or req.export_srt):
+            srt_fname = f"{base_name}{suffix}.srt"
+            srt_file = out_dir / srt_fname
+            srt_file.write_text(entries_to_srt(full_subs), encoding="utf-8")
+            artifacts.append(
+                ExportArtifact(
+                    filename=srt_fname,
+                    path=str(srt_file),
+                    url=_artifact_url(srt_fname),
+                    size_bytes=srt_file.stat().st_size,
+                    kind="srt",
+                )
+            )
+
+        if req.subtitle_mode == "burn" and full_subs:
+            emit(0.15, "Queimando legendas", f"Aplicando legendas no vídeo inteiro ({encoder_label})...")
+            ass_temp = out_dir / "_full_subs.ass"
+            ass_temp.write_text(entries_to_ass(full_subs, req.subtitle_font_size), encoding="utf-8")
+            try:
+                def _build_full_burn_cmd(enc_v_args: list[str]) -> list[str]:
+                    c = [
+                        ffmpeg,
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-i",
+                        str(video_path),
+                        "-vf",
+                        f"ass={ass_temp.name}",
+                    ] + enc_v_args
+                    if project.video.has_audio:
+                        if req.normalize_audio:
+                            c += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+                        else:
+                            c += ["-c:a", "copy"]
+                    else:
+                        c += ["-an"]
+                    c += ["-movflags", "+faststart", str(final_path)]
+                    return c
+
+                try:
+                    _run_ffmpeg(_build_full_burn_cmd(v_args), cwd=out_dir)
+                except RuntimeError:
+                    if encoder_label == "h264_nvenc":
+                        encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                        _run_ffmpeg(_build_full_burn_cmd(fb_args), cwd=out_dir)
+                    else:
+                        raise
+            finally:
+                ass_temp.unlink(missing_ok=True)
+        elif req.subtitle_mode == "soft" and srt_file:
+            emit(0.25, "Embutindo legenda", "Adicionando faixa de legenda selecionável (.srt) ao vídeo inteiro...")
+            if req.normalize_audio and project.video.has_audio:
+                norm_temp = out_dir / "_full_norm.mp4"
+                try:
+                    _run_ffmpeg(
+                        [
+                            ffmpeg,
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-y",
+                            "-i",
+                            str(video_path),
+                            "-c:v",
+                            "copy",
+                            "-af",
+                            "loudnorm=I=-14:TP=-1.5:LRA=11",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "192k",
+                            str(norm_temp),
+                        ]
+                    )
+                    _mux_soft_subtitles(
+                        ffmpeg=ffmpeg,
+                        video_in=norm_temp,
+                        srt_in=srt_file,
+                        video_out=final_path,
+                        has_audio=project.video.has_audio,
+                        lang_code=transcript_lang,
+                    )
+                finally:
+                    norm_temp.unlink(missing_ok=True)
+            else:
+                encoder_label = "copy"
+                _mux_soft_subtitles(
+                    ffmpeg=ffmpeg,
+                    video_in=video_path,
+                    srt_in=srt_file,
+                    video_out=final_path,
+                    has_audio=project.video.has_audio,
+                    lang_code=transcript_lang,
+                )
+        else:
+            emit(0.25, "Exportando vídeo inteiro", f"Processando vídeo completo ({encoder_label})...")
+            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path)]
+            if encoder_label == "copy" and not req.normalize_audio:
+                cmd += ["-c", "copy", "-movflags", "+faststart", str(final_path)]
+                _run_ffmpeg(cmd)
+            else:
+                def _build_full_cmd(enc_v_args: list[str]) -> list[str]:
+                    c = list(cmd) + enc_v_args
+                    if project.video.has_audio:
+                        if req.normalize_audio:
+                            c += ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-c:a", "aac", "-b:a", "192k"]
+                        else:
+                            c += ["-c:a", "copy"]
+                    else:
+                        c += ["-an"]
+                    c += ["-movflags", "+faststart", str(final_path)]
+                    return c
+
+                try:
+                    _run_ffmpeg(_build_full_cmd(v_args))
+                except RuntimeError:
+                    if encoder_label == "h264_nvenc":
+                        encoder_label, fb_args = _resolve_video_encoder("cpu", requires_reencode=True)
+                        _run_ffmpeg(_build_full_cmd(fb_args))
+                    else:
+                        raise
+
+        total_dur = project.video.duration
+        try:
+            total_dur = probe_video(final_path).duration or total_dur
+        except Exception:
+            pass
+
+        artifacts.append(
+            ExportArtifact(
+                filename=final_fname,
+                path=str(final_path),
+                url=_artifact_url(final_fname),
+                size_bytes=final_path.stat().st_size,
+                duration=round(total_dur, 3),
+                kind="video",
+            )
+        )
+    elif req.mode == "clips":
         emit(0.05, "Exportando mini-vídeos", f"Cortando {total} trechos ({encoder_label})...")
         total_dur = 0.0
         for idx, item in enumerate(valid_items, start=1):
@@ -669,8 +816,8 @@ def run_flow2(
             )
         )
 
-    # Save EDL timeline if requested
-    if req.export_edl:
+    # Save EDL timeline if requested (only applicable when cutting segments)
+    if req.export_edl and req.mode != "full_video" and valid_items:
         edl_fname = f"{base_name}_timeline.edl"
         edl_path = out_dir / edl_fname
         _write_edl(
@@ -701,7 +848,7 @@ def run_flow2(
         "mode": req.mode,
         "encoder_used": encoder_label,
         "transition": req.transition,
-        "selected_items": [it.model_dump() for it in valid_items],
+        "selected_items": [] if req.mode == "full_video" else [it.model_dump() for it in valid_items],
         "artifacts": [a.model_dump() for a in artifacts],
     }
     manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -712,7 +859,7 @@ def run_flow2(
         mode=req.mode,
         encoder_used=encoder_label,
         transition=req.transition,
-        clip_count=len(valid_items),
+        clip_count=1 if req.mode == "full_video" else len(valid_items),
         total_duration=round(total_dur, 3),
         output_dir=str(out_dir),
         artifacts=artifacts,

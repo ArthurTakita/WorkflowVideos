@@ -628,7 +628,7 @@ def api_start_flow2(project_id: str, req: Flow2Request) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Projeto não encontrado.")
 
     items = req.items if req.items is not None else load_selection(project_id).items
-    if not items:
+    if req.mode != "full_video" and not items:
         raise HTTPException(
             status_code=400,
             detail="Nenhum trecho selecionado. Marque ao menos um trecho antes de rodar o Fluxo 2.",

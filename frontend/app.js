@@ -1064,7 +1064,12 @@
     exportsList.forEach((exp) => {
       const card = document.createElement("div");
       card.className = "export-card";
-      const modeTitle = exp.mode === "montage" ? "Videoclipe único" : `${exp.clip_count} mini-vídeos`;
+      const modeTitle =
+        exp.mode === "full_video"
+          ? "Vídeo inteiro original"
+          : exp.mode === "montage"
+            ? "Videoclipe único"
+            : `${exp.clip_count} mini-vídeos`;
       const artsHtml = (exp.artifacts || [])
         .map(
           (a) => `
@@ -1109,12 +1114,13 @@
   async function submitFlow2(e) {
     e.preventDefault();
     if (!state.activeProjectId) return;
-    if (!state.selection.length) {
-      toast("Selecione pelo menos um trecho na aba Curadoria antes de exportar.", "error");
+
+    const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
+    if (mode !== "full_video" && !state.selection.length) {
+      toast("Selecione pelo menos um trecho na aba Curadoria antes de exportar (ou escolha 'Vídeo inteiro original').", "error");
       return;
     }
 
-    const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
     const rawCrossfade = parseFloat(String($("f2-crossfade-sec").value || "0.35").replace(",", "."));
     const crossfadeSec = Number.isFinite(rawCrossfade) ? Math.min(2.0, Math.max(0.1, rawCrossfade)) : 0.35;
     const subMode = $("f2-subtitle-mode").value || "none";
@@ -1501,13 +1507,22 @@
     });
 
     // Flow 2 form interactions
-    const updateFlow2Visibility = () => {
+    const updateFlow2Visibility = (ev = null) => {
       const mode = document.querySelector('input[name="export_mode"]:checked')?.value || "montage";
       const isMontage = mode === "montage";
+      const isFull = mode === "full_video";
       const isCrossfade = isMontage && $("f2-transition").value === "crossfade";
       $("montage-options").classList.toggle("hidden", !isMontage);
       $("crossfade-dur-wrap").classList.toggle("hidden", !isCrossfade);
       $("f2-crossfade-sec").disabled = !isCrossfade;
+
+      $("f2-full-video-notice")?.classList.toggle("hidden", !isFull);
+      $("selection-queue")?.classList.toggle("dimmed", isFull);
+
+      // If user explicitly chooses full_video and already has a transcript, pre-select burn subtitles
+      if (isFull && ev?.target?.name === "export_mode" && $("f2-subtitle-mode").value === "none" && state.transcript?.segments?.length) {
+        $("f2-subtitle-mode").value = "burn";
+      }
 
       const isBurn = $("f2-subtitle-mode").value === "burn";
       $("f2-sub-font-wrap").classList.toggle("hidden", !isBurn);

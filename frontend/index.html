@@ -413,6 +413,10 @@
                   </div>
                 </div>
 
+                <div id="f2-full-video-notice" class="full-video-notice hidden">
+                  Modo <strong>Vídeo inteiro original</strong> ativo: os cortes abaixo serão ignorados e o vídeo completo será exportado (ideal para aplicar apenas a legenda).
+                </div>
+
                 <div id="selection-queue" class="selection-queue">
                   <div class="empty-hint">Nenhum trecho selecionado. Volte à aba Curadoria e marque os trechos desejados.</div>
                 </div>
@@ -427,7 +431,7 @@
                   <form id="flow2-form" class="form-stack" novalidate>
                     <div class="field">
                       <label>Formato de saída</label>
-                      <div class="radio-cards">
+                      <div class="radio-cards radio-cards-3">
                         <label class="radio-card">
                           <input type="radio" name="export_mode" value="montage" checked />
                           <div>
@@ -440,6 +444,13 @@
                           <div>
                             <strong>Vários mini-vídeos</strong>
                             <span>Salva cada trecho escolhido como um arquivo separado.</span>
+                          </div>
+                        </label>
+                        <label class="radio-card">
+                          <input type="radio" name="export_mode" value="full_video" />
+                          <div>
+                            <strong>Vídeo inteiro original</strong>
+                            <span>Sem cortes — mantém o vídeo completo para aplicar apenas a legenda.</span>
                           </div>
                         </label>
                       </div>
