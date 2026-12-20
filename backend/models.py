@@ -7,13 +7,14 @@ Grade = Literal["A", "B", "C"]
 VideoStyle = Literal["auto", "travel", "vlog", "gameplay", "sports_action"]
 ConcreteStyle = Literal["travel", "vlog", "gameplay", "sports_action"]
 AnalysisMode = Literal["fast", "ollama"]
-ExportMode = Literal["clips", "montage", "full_video"]
+ExportMode = Literal["clips", "montage", "full_video", "soundtrack"]
 EncoderMode = Literal["auto", "nvenc", "cpu", "copy"]
 TransitionMode = Literal["cut", "crossfade"]
 SubtitleMode = Literal["none", "burn", "soft"]
+AudioMixMode = Literal["mix", "replace"]
 WhisperModelSize = Literal["tiny", "base", "small", "medium", "large-v3-turbo"]
 WhisperDevice = Literal["auto", "cuda", "cpu"]
-JobKind = Literal["flow1", "flow2", "transcribe"]
+JobKind = Literal["flow1", "flow2", "transcribe", "soundtrack"]
 JobState = Literal["queued", "running", "completed", "failed", "cancelled"]
 
 
@@ -164,6 +165,37 @@ class ExportArtifact(BaseModel):
     size_bytes: int
     duration: float = 0.0
     kind: Literal["video", "edl", "srt", "manifest"] = "video"
+
+
+class MusicDownloadRequest(BaseModel):
+    url: str
+    title: str = ""
+    artist: str = ""
+    license: str = "Royalty-Free"
+    source: str = "url"
+    attribution: str = ""
+
+
+class MusicLocalAddRequest(BaseModel):
+    audio_path: str
+    title: str = ""
+
+
+class SoundtrackApplyRequest(BaseModel):
+    target_video_path: str = ""
+    music_id: Optional[str] = None
+    music_path: Optional[str] = None
+    music_url: Optional[str] = None
+    music_title: str = ""
+    mix_mode: AudioMixMode = "mix"
+    original_volume: float = Field(default=1.0, ge=0.0, le=2.0)
+    music_volume: float = Field(default=0.35, ge=0.0, le=2.0)
+    music_start_sec: float = Field(default=0.0, ge=0.0, le=3600.0)
+    loop_music: bool = True
+    fade_in_sec: float = Field(default=1.5, ge=0.0, le=15.0)
+    fade_out_sec: float = Field(default=2.5, ge=0.0, le=15.0)
+    fade_original_out: bool = False
+    output_name: str = ""
 
 
 class ExportRecord(BaseModel):

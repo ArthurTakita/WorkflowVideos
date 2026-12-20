@@ -17,7 +17,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from .config import (
+    AUDIO_EXTENSIONS,
     FRONTEND_DIR,
+    MUSIC_DIR,
     UPLOADS_DIR,
     VIDEO_EXTENSIONS,
     WORKSPACE_DIR,
@@ -31,14 +33,30 @@ from .models import (
     Flow2Request,
     JobKind,
     JobStatus,
+    MusicDownloadRequest,
+    MusicLocalAddRequest,
     ProjectCreateLocalRequest,
     SegmentUpdatePayload,
     SelectionPayload,
+    SoundtrackApplyRequest,
     TranscribeRequest,
     TranscriptUpdatePayload,
 )
+from .music_library import (
+    EXTERNAL_REPOSITORIES,
+    delete_local_track,
+    download_track_from_url,
+    get_curated_suggestions,
+    get_local_track,
+    list_local_tracks,
+    register_local_audio_file,
+    save_uploaded_audio,
+    search_incompetech,
+    search_internet_archive,
+)
 from .ollama_classifier import get_ollama_status
 from .presets import list_presets_payload
+from .soundtrack_mixer import apply_soundtrack
 from .storage import (
     create_project,
     delete_project,
@@ -223,22 +241,25 @@ def api_unload_ai_memory(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.get("/api/fs/browse")
-def browse_filesystem(path: str = "") -> dict[str, Any]:
+def browse_filesystem(path: str = "", kind: str = "video") -> dict[str, Any]:
     """
-    Safe local file browser for selecting videos directly on disk without uploading/duplicating.
-    Supports Windows drive letters and standard user video directories.
+    Safe local file browser for selecting videos or audio tracks directly on disk without duplicating.
+    Supports Windows drive letters and standard user directories.
     """
     is_win = platform.system().lower() == "windows"
+    is_audio = kind.strip().lower() == "audio"
+    allowed_exts = AUDIO_EXTENSIONS if is_audio else VIDEO_EXTENSIONS
     home = Path.home()
 
     quick_paths: list[dict[str, str]] = []
-    for label, candidate in [
+    candidates = [
         ("Pasta do Usuário", home),
-        ("Vídeos", home / "Videos"),
+        ("Músicas", home / "Music") if is_audio else ("Vídeos", home / "Videos"),
         ("Downloads", home / "Downloads"),
         ("Área de Trabalho", home / "Desktop"),
-        ("Workspace", WORKSPACE_DIR),
-    ]:
+        ("Biblioteca de Músicas", MUSIC_DIR) if is_audio else ("Workspace", WORKSPACE_DIR),
+    ]
+    for label, candidate in candidates:
         if candidate.exists() and candidate.is_dir():
             quick_paths.append({"label": label, "path": str(candidate)})
 
@@ -249,8 +270,8 @@ def browse_filesystem(path: str = "") -> dict[str, Any]:
                 quick_paths.append({"label": f"Disco ({letter}:)", "path": str(drive)})
 
     if not path.strip():
-        default_dir = home / "Videos" if (home / "Videos").exists() else home
-        target = default_dir
+        preferred = (home / "Music") if is_audio else (home / "Videos")
+        target = preferred if preferred.exists() else home
     else:
         target = Path(path).expanduser()
 
@@ -259,7 +280,7 @@ def browse_filesystem(path: str = "") -> dict[str, Any]:
 
     parent = str(target.parent) if target.parent != target else ""
     dirs: list[dict[str, Any]] = []
-    videos: list[dict[str, Any]] = []
+    files: list[dict[str, Any]] = []
 
     try:
         entries = list(target.iterdir())
@@ -272,8 +293,8 @@ def browse_filesystem(path: str = "") -> dict[str, Any]:
                 continue
             if entry.is_dir():
                 dirs.append({"name": entry.name, "path": str(entry)})
-            elif entry.is_file() and entry.suffix.lower() in VIDEO_EXTENSIONS:
-                videos.append(
+            elif entry.is_file() and entry.suffix.lower() in allowed_exts:
+                files.append(
                     {
                         "name": entry.name,
                         "path": str(entry),
@@ -284,14 +305,16 @@ def browse_filesystem(path: str = "") -> dict[str, Any]:
             continue
 
     dirs.sort(key=lambda d: d["name"].lower())
-    videos.sort(key=lambda f: f["name"].lower())
+    files.sort(key=lambda f: f["name"].lower())
 
     return {
+        "kind": "audio" if is_audio else "video",
         "current_path": str(target.resolve()),
         "parent_path": parent,
         "quick_paths": quick_paths,
         "directories": dirs[:200],
-        "videos": videos[:200],
+        "videos": files[:200],
+        "files": files[:200],
     }
 
 
@@ -639,6 +662,114 @@ def api_start_flow2(project_id: str, req: Flow2Request) -> dict[str, Any]:
         return rec.model_dump()
 
     job = _launch_background_job(project_id, "flow2", _work)
+    return job.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 — Music Library, Online Royalty-Free Repositories & Soundtrack Mix
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/music/catalog")
+def api_music_catalog(style: str = "all") -> dict[str, Any]:
+    return {
+        "curated": get_curated_suggestions(style=style),
+        "local": list_local_tracks(),
+        "repositories": EXTERNAL_REPOSITORIES,
+    }
+
+
+@app.get("/api/music/search")
+def api_music_search(source: str = "incompetech", q: str = "", style: str = "") -> dict[str, Any]:
+    src = source.strip().lower()
+    try:
+        if src == "archive":
+            items = search_internet_archive(query=q, style=style)
+        else:
+            items = search_incompetech(query=q, style=style)
+        return {"source": src, "items": items}
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Não foi possível consultar o repositório online ({src}): {exc}",
+        )
+
+
+@app.post("/api/music/download")
+def api_music_download(req: MusicDownloadRequest) -> dict[str, Any]:
+    try:
+        item = download_track_from_url(
+            url=req.url,
+            title=req.title,
+            artist=req.artist,
+            license_str=req.license,
+            source=req.source,
+            attribution=req.attribution,
+        )
+        return {"track": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao baixar áudio da URL: {exc}")
+
+
+@app.post("/api/music/local")
+def api_music_add_local(req: MusicLocalAddRequest) -> dict[str, Any]:
+    try:
+        item = register_local_audio_file(req.audio_path, title=req.title)
+        return {"track": item}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/music/upload")
+async def api_music_upload(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+) -> dict[str, Any]:
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Arquivo de áudio vazio.")
+    if len(content) > 60 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Arquivo de áudio excede o limite de 60 MB.")
+    try:
+        item = save_uploaded_audio(file.filename or "trilha.mp3", content, title=title)
+        return {"track": item}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/music/file/{track_id}")
+def api_music_stream(track_id: str):
+    track = get_local_track(track_id)
+    if not track:
+        raise HTTPException(status_code=404, detail="Música não encontrada.")
+    target = Path(track["path"])
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Arquivo de áudio não encontrado no disco.")
+    media_type = mimetypes.guess_type(str(target))[0] or "audio/mpeg"
+    return FileResponse(str(target), media_type=media_type)
+
+
+@app.delete("/api/music/{track_id}")
+def api_music_delete(track_id: str) -> dict[str, Any]:
+    if not delete_local_track(track_id):
+        raise HTTPException(status_code=404, detail="Música não encontrada.")
+    return {"ok": True}
+
+
+@app.post("/api/projects/{project_id}/soundtrack")
+def api_apply_soundtrack(project_id: str, req: SoundtrackApplyRequest) -> dict[str, Any]:
+    if not get_project(project_id):
+        raise HTTPException(status_code=404, detail="Projeto não encontrado.")
+
+    def _work(cb: Callable[[float, str, str], None], _cancel: threading.Event) -> dict[str, Any]:
+        rec = apply_soundtrack(project_id=project_id, req=req, progress_cb=cb)
+        return rec.model_dump()
+
+    job = _launch_background_job(project_id, "soundtrack", _work)
     return job.model_dump()
 
 

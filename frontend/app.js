@@ -14,8 +14,12 @@
     gradeFilter: "ALL",
     playingSegment: null,
     activeJobId: null,
+    fsBrowseKind: "video",
     fsCurrentPath: "",
     fsParentPath: "",
+    musicCatalog: null,
+    selectedMusic: null,
+    selectedTargetVideoPath: "",
   };
 
   // ---------- Utilities ----------
@@ -373,6 +377,7 @@
     renderCuratePanel();
     renderSubtitlesPanel();
     renderFlow2Panel();
+    renderSoundtrackPanel();
   }
 
   function updateNavBadges() {
@@ -401,9 +406,13 @@
     $("panel-curate").classList.toggle("hidden", tabName !== "curate");
     $("panel-subtitles").classList.toggle("hidden", tabName !== "subtitles");
     $("panel-flow2").classList.toggle("hidden", tabName !== "flow2");
+    $("panel-soundtrack").classList.toggle("hidden", tabName !== "soundtrack");
 
     if (tabName === "curate") {
       requestAnimationFrame(() => drawWaveform());
+    } else if (tabName === "soundtrack") {
+      renderSoundtrackPanel();
+      loadMusicCatalog();
     }
   }
 
@@ -1065,11 +1074,13 @@
       const card = document.createElement("div");
       card.className = "export-card";
       const modeTitle =
-        exp.mode === "full_video"
-          ? "Vídeo inteiro original"
-          : exp.mode === "montage"
-            ? "Videoclipe único"
-            : `${exp.clip_count} mini-vídeos`;
+        exp.mode === "soundtrack"
+          ? "Vídeo com trilha sonora"
+          : exp.mode === "full_video"
+            ? "Vídeo inteiro original"
+            : exp.mode === "montage"
+              ? "Videoclipe único"
+              : `${exp.clip_count} mini-vídeos`;
       const artsHtml = (exp.artifacts || [])
         .map(
           (a) => `
@@ -1077,6 +1088,7 @@
             <span class="artifact-name" title="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</span>
             <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
               <span class="muted mono small">${fmtBytes(a.size_bytes)}</span>
+              ${a.kind === "video" && exp.mode !== "soundtrack" ? `<button type="button" class="btn btn-ghost btn-sm btn-use-st" data-vpath="${escapeHtml(a.path)}">Trilha →</button>` : ""}
               <a class="btn btn-secondary btn-sm" href="${a.url}" target="_blank" rel="noopener">Abrir</a>
             </div>
           </div>`
@@ -1093,6 +1105,13 @@
         </div>
         <div class="export-artifacts">${artsHtml}</div>
       `;
+
+      card.querySelectorAll(".btn-use-st").forEach((b) => {
+        b.addEventListener("click", () => {
+          state.selectedTargetVideoPath = b.dataset.vpath || "";
+          switchTab("soundtrack");
+        });
+      });
 
       card.querySelector(".btn-open-dir").addEventListener("click", async () => {
         try {
@@ -1158,7 +1177,427 @@
       $("job-banner").scrollIntoView({ behavior: "smooth", block: "nearest" });
       await pollJob(job.job_id, async () => {
         await openProject(state.activeProjectId);
-        toast("Fluxo 2 concluído! Vídeo exportado com sucesso.", "ok");
+        toast("Fluxo 2 concluído! Vídeo exportado. Você já pode adicionar uma trilha sonora na Etapa 5.", "ok");
+      });
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+
+  // ---------- Stage 5: Soundtrack & Music Library ----------
+  function previewAudioTrack(track) {
+    const bar = $("music-preview-bar");
+    const audio = $("music-preview-audio");
+    const src = track.audio_url || track.url;
+    if (!src) return;
+    $("music-preview-title").textContent = `${track.title}${track.artist ? ` — ${track.artist}` : ""}`;
+    $("music-preview-license").textContent = track.license || "";
+    bar.classList.remove("hidden");
+    if (audio.getAttribute("src") !== src) {
+      audio.setAttribute("src", src);
+      audio.load();
+    }
+    audio.play().catch(() => {});
+  }
+
+  function renderSelectedTrackBox() {
+    const box = $("st-selected-track-box");
+    const tr = state.selectedMusic;
+    if (!tr) {
+      box.className = "selected-track-box";
+      box.innerHTML = `<span class="muted small">Nenhuma trilha selecionada — escolha uma música na coluna ao lado.</span>`;
+      return;
+    }
+    box.className = "selected-track-box has-track";
+    box.innerHTML = `
+      <div class="row-between">
+        <div>
+          <strong>🎵 ${escapeHtml(tr.title)}</strong>
+          <div class="small muted">${escapeHtml(tr.artist || "Trilha")} · ${escapeHtml(tr.license || "Royalty-Free")}${tr.duration ? ` · ${fmtTime(tr.duration)}` : ""}</div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-preview-selected-track">▶ Ouvir</button>
+      </div>
+      ${
+        tr.attribution
+          ? `<div class="row-between small" style="margin-top:4px;gap:8px">
+               <span class="muted" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(tr.attribution)}">${escapeHtml(tr.attribution)}</span>
+               <button type="button" class="link-btn" id="btn-copy-attrib">Copiar crédito</button>
+             </div>`
+          : ""
+      }
+    `;
+    box.querySelector("#btn-preview-selected-track")?.addEventListener("click", () => previewAudioTrack(tr));
+    box.querySelector("#btn-copy-attrib")?.addEventListener("click", () => {
+      navigator.clipboard?.writeText(tr.attribution).then(
+        () => toast("Crédito da música copiado!", "ok"),
+        () => toast(tr.attribution)
+      );
+    });
+  }
+
+  async function selectMusicTrack(track, btnEl = null) {
+    // If track is already local, select immediately
+    if (track.local_track_id) {
+      const localMatch = state.musicCatalog?.local?.find((x) => x.id === track.local_track_id);
+      if (localMatch) {
+        state.selectedMusic = localMatch;
+        renderSelectedTrackBox();
+        renderCuratedMusicList();
+        renderLocalMusicList();
+        toast(`Trilha "${localMatch.title}" selecionada!`, "ok");
+        return;
+      }
+    }
+    if (track.path && track.audio_url) {
+      state.selectedMusic = track;
+      renderSelectedTrackBox();
+      renderCuratedMusicList();
+      renderLocalMusicList();
+      toast(`Trilha "${track.title}" selecionada!`, "ok");
+      return;
+    }
+
+    // Online track: download once into local workspace/music library so preview & FFmpeg work offline
+    if (track.url) {
+      const origText = btnEl ? btnEl.textContent : "";
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.textContent = "Baixando...";
+      }
+      try {
+        const res = await api("/api/music/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            url: track.url,
+            title: track.title || "",
+            artist: track.artist || "",
+            license: track.license || "Royalty-Free",
+            source: track.source || "url",
+            attribution: track.attribution || "",
+          }),
+        });
+        state.selectedMusic = res.track;
+        await loadMusicCatalog();
+        renderSelectedTrackBox();
+        toast(`Trilha "${res.track.title}" baixada e selecionada!`, "ok");
+      } catch (err) {
+        toast(`Erro ao baixar trilha: ${err.message}`, "error");
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.textContent = origText;
+        }
+      }
+    }
+  }
+
+  function renderTrackListInto(container, tracks, { isLocal = false } = {}) {
+    container.innerHTML = "";
+    if (!tracks || !tracks.length) {
+      container.innerHTML = `<div class="empty-hint">${isLocal ? "Nenhuma música na biblioteca local ainda. Baixe uma sugestão ou envie um arquivo do PC." : "Nenhuma trilha encontrada."}</div>`;
+      return;
+    }
+
+    tracks.forEach((tr) => {
+      const isSelected =
+        state.selectedMusic &&
+        (state.selectedMusic.id === tr.id ||
+          (tr.local_track_id && state.selectedMusic.id === tr.local_track_id) ||
+          (tr.url && state.selectedMusic.origin_url === tr.url));
+
+      const row = document.createElement("div");
+      row.className = `music-row ${isSelected ? "active" : ""}`;
+      const durText = tr.duration ? fmtTime(tr.duration) : tr.duration_label || "";
+      row.innerHTML = `
+        <div class="music-row-info">
+          <div class="music-row-title">
+            <span>${escapeHtml(tr.title)}</span>
+            ${tr.recommended ? `<span class="tag-pill">Recomendada</span>` : ""}
+            ${tr.local_track_id && !isLocal ? `<span class="mini-tag">Em cache</span>` : ""}
+          </div>
+          <div class="music-row-meta">
+            ${escapeHtml(tr.artist || "")}${tr.mood ? ` · ${escapeHtml(tr.mood)}` : ""}${tr.bpm ? ` · ${tr.bpm} BPM` : ""}${durText ? ` · ${escapeHtml(durText)}` : ""} · ${escapeHtml(tr.license || "Royalty-Free")}
+          </div>
+        </div>
+        <div class="music-row-actions">
+          <button type="button" class="btn btn-ghost btn-sm btn-preview-m" title="Ouvir preview">▶</button>
+          <button type="button" class="btn ${isSelected ? "btn-primary" : "btn-secondary"} btn-sm btn-pick-m">
+            ${isSelected ? "Selecionada" : isLocal || tr.local_track_id ? "Usar" : "Baixar e usar"}
+          </button>
+          ${isLocal ? `<button type="button" class="btn btn-ghost btn-sm danger-text btn-del-m" title="Remover da biblioteca">✕</button>` : ""}
+        </div>
+      `;
+
+      row.querySelector(".btn-preview-m").addEventListener("click", () => previewAudioTrack(tr));
+      row.querySelector(".btn-pick-m").addEventListener("click", (ev) => selectMusicTrack(tr, ev.currentTarget));
+
+      if (isLocal) {
+        row.querySelector(".btn-del-m").addEventListener("click", async () => {
+          await api(`/api/music/${tr.id}`, { method: "DELETE" });
+          if (state.selectedMusic?.id === tr.id) {
+            state.selectedMusic = null;
+            renderSelectedTrackBox();
+          }
+          await loadMusicCatalog();
+          toast("Música removida da biblioteca.");
+        });
+      }
+
+      container.appendChild(row);
+    });
+  }
+
+  function renderCuratedMusicList() {
+    if (!state.musicCatalog) return;
+    const style = state.activeProject?.detected_style || state.analysis?.detected_style || "all";
+    $("curated-style-hint").textContent =
+      style !== "all"
+        ? `Priorizadas para o estilo detectado: ${styleLabel(style)}.`
+        : "Trilhas royalty-free selecionadas por estilo de vídeo.";
+    renderTrackListInto($("curated-music-list"), state.musicCatalog.curated || []);
+
+    const reposBox = $("external-repos-list");
+    reposBox.innerHTML = (state.musicCatalog.repositories || [])
+      .map(
+        (r) => `
+        <a class="repo-card" href="${r.url}" target="_blank" rel="noopener">
+          <strong class="small">${escapeHtml(r.name)} ↗</strong>
+          <span class="small muted">${escapeHtml(r.license)} — ${escapeHtml(r.description)}</span>
+        </a>`
+      )
+      .join("");
+  }
+
+  function renderLocalMusicList() {
+    const local = state.musicCatalog?.local || [];
+    $("local-music-count").textContent = String(local.length);
+    renderTrackListInto($("local-music-list"), local, { isLocal: true });
+  }
+
+  async function loadMusicCatalog() {
+    try {
+      const style = state.activeProject?.detected_style || state.analysis?.detected_style || "all";
+      state.musicCatalog = await api(`/api/music/catalog?style=${encodeURIComponent(style)}`);
+      renderCuratedMusicList();
+      renderLocalMusicList();
+    } catch (err) {
+      toast(`Erro ao carregar catálogo de músicas: ${err.message}`, "error");
+    }
+  }
+
+  async function submitMusicSearch(e) {
+    e.preventDefault();
+    const source = $("music-search-source").value || "incompetech";
+    const q = $("music-search-query").value.trim();
+    const style = state.activeProject?.detected_style || "";
+    const btn = $("btn-music-search");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Buscando...";
+    $("music-search-results").innerHTML = `<div class="empty-hint">Consultando repositório ${escapeHtml(source)}...</div>`;
+    try {
+      const data = await api(
+        `/api/music/search?source=${encodeURIComponent(source)}&q=${encodeURIComponent(q)}&style=${encodeURIComponent(style)}`
+      );
+      renderTrackListInto($("music-search-results"), data.items || []);
+    } catch (err) {
+      $("music-search-results").innerHTML = `<div class="empty-hint">${escapeHtml(err.message)}</div>`;
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+
+  async function submitMusicUrl(e) {
+    e.preventDefault();
+    const url = $("music-url-input").value.trim();
+    if (!url) {
+      toast("Cole a URL de um arquivo de áudio (.mp3, .wav, .ogg ou archive.org/details/...).", "error");
+      return;
+    }
+    const btn = $("btn-music-url-download");
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Baixando áudio...";
+    try {
+      const res = await api("/api/music/download", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url,
+          title: $("music-url-title").value.trim(),
+          source: "url",
+        }),
+      });
+      state.selectedMusic = res.track;
+      $("music-url-form").reset();
+      await loadMusicCatalog();
+      renderSelectedTrackBox();
+      toast(`Trilha "${res.track.title}" baixada e selecionada!`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  }
+
+  async function handleMusicUpload(ev) {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    try {
+      const res = await api("/api/music/upload", { method: "POST", body: fd });
+      state.selectedMusic = res.track;
+      await loadMusicCatalog();
+      renderSelectedTrackBox();
+      toast(`Música "${res.track.title}" adicionada à biblioteca e selecionada!`, "ok");
+    } catch (err) {
+      toast(`Erro ao enviar música: ${err.message}`, "error");
+    } finally {
+      ev.target.value = "";
+    }
+  }
+
+  function renderSoundtrackPanel() {
+    const p = state.activeProject;
+    if (!p) return;
+
+    // Populate target video selector (Flow 2 exports first, then original video)
+    const sel = $("st-target-video");
+    const prevVal = state.selectedTargetVideoPath || sel.value;
+    sel.innerHTML = "";
+
+    const options = [];
+    (p.exports || []).forEach((exp) => {
+      if (exp.mode === "soundtrack") return;
+      (exp.artifacts || []).forEach((a) => {
+        if (a.kind === "video") {
+          const prefix =
+            exp.mode === "montage"
+              ? "Videoclipe"
+              : exp.mode === "full_video"
+                ? "Vídeo inteiro"
+                : "Mini-vídeo";
+          options.push({
+            path: a.path,
+            label: `${prefix}: ${a.filename} (${fmtTime(a.duration)})`,
+          });
+        }
+      });
+    });
+
+    options.push({
+      path: p.video.path,
+      label: `Vídeo original: ${p.video.filename} (${fmtTime(p.video.duration)})`,
+    });
+
+    options.forEach((o) => {
+      const opt = document.createElement("option");
+      opt.value = o.path;
+      opt.textContent = o.label;
+      if (prevVal && prevVal === o.path) opt.selected = true;
+      sel.appendChild(opt);
+    });
+    if (sel.options.length && sel.selectedIndex < 0) sel.selectedIndex = 0;
+
+    renderSelectedTrackBox();
+
+    // Render soundtrack exports history
+    const histBox = $("soundtrack-history");
+    const stExports = (p.exports || []).filter((e) => e.mode === "soundtrack");
+    histBox.innerHTML = "";
+    if (!stExports.length) {
+      histBox.innerHTML = `<div class="empty-hint">Nenhum vídeo com trilha gerado neste projeto ainda.</div>`;
+    } else {
+      stExports.forEach((exp) => {
+        const card = document.createElement("div");
+        card.className = "export-card";
+        const artsHtml = (exp.artifacts || [])
+          .map(
+            (a) => `
+            <div class="artifact-row">
+              <span class="artifact-name" title="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</span>
+              <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
+                <span class="muted mono small">${fmtBytes(a.size_bytes)}</span>
+                <a class="btn btn-secondary btn-sm" href="${a.url}" target="_blank" rel="noopener">Abrir</a>
+              </div>
+            </div>`
+          )
+          .join("");
+        card.innerHTML = `
+          <div class="export-card-head">
+            <div>
+              <strong>Vídeo com trilha sonora</strong>
+              <span class="muted small mono"> · ${fmtTime(exp.total_duration)} · ${exp.encoder_used}</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm btn-open-dir">Abrir pasta</button>
+          </div>
+          <div class="export-artifacts">${artsHtml}</div>
+        `;
+        card.querySelector(".btn-open-dir").addEventListener("click", async () => {
+          try {
+            const res = await api("/api/system/open-folder", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ path: exp.output_dir }),
+            });
+            if (!res.ok) toast(`Pasta salva em: ${exp.output_dir}`);
+          } catch (_) {
+            toast(`Pasta salva em: ${exp.output_dir}`);
+          }
+        });
+        histBox.appendChild(card);
+      });
+    }
+  }
+
+  async function submitSoundtrack(e) {
+    e.preventDefault();
+    if (!state.activeProjectId) return;
+    if (!state.selectedMusic) {
+      toast("Selecione uma música na coluna à esquerda antes de aplicar a trilha.", "error");
+      return;
+    }
+
+    const mixMode = document.querySelector('input[name="st_mix_mode"]:checked')?.value || "mix";
+    const payload = {
+      target_video_path: $("st-target-video").value || "",
+      music_id: state.selectedMusic.id || null,
+      music_path: state.selectedMusic.path || null,
+      music_url: state.selectedMusic.url || null,
+      music_title: state.selectedMusic.title || "",
+      mix_mode: mixMode,
+      original_volume: (parseFloat($("st-orig-vol").value) || 100) / 100.0,
+      music_volume: (parseFloat($("st-music-vol").value) || 35) / 100.0,
+      music_start_sec: Math.max(0, parseFloat($("st-music-start").value) || 0),
+      loop_music: $("st-loop-music").checked,
+      fade_in_sec: Math.max(0, parseFloat($("st-fade-in").value) || 0),
+      fade_out_sec: Math.max(0, parseFloat($("st-fade-out").value) || 0),
+      fade_original_out: $("st-fade-orig-out").checked,
+      output_name: $("st-output-name").value.trim(),
+    };
+
+    const btn = $("btn-run-soundtrack");
+    const origText = btn.textContent;
+    try {
+      btn.disabled = true;
+      btn.textContent = "Aplicando trilha sonora...";
+      const job = await api(`/api/projects/${state.activeProjectId}/soundtrack`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      $("job-banner").scrollIntoView({ behavior: "smooth", block: "nearest" });
+      await pollJob(job.job_id, async () => {
+        await openProject(state.activeProjectId);
+        toast("Trilha sonora aplicada com sucesso!", "ok");
       });
     } catch (err) {
       toast(err.message, "error");
@@ -1206,8 +1645,18 @@
     }
   }
 
-  // ---------- Local File Browser Modal ----------
-  function openNewProjectModal() {
+  // ---------- Local File Browser Modal (Video & Audio) ----------
+  function openNewProjectModal(kind = "video") {
+    state.fsBrowseKind = kind;
+    const isAudio = kind === "audio";
+    $("modal-title").textContent = isAudio ? "Selecionar Música do Computador" : "Adicionar Vídeo ao Workflow";
+    $("input-local-path").value = "";
+    $("input-local-path").placeholder = isAudio
+      ? "Ex.: D:\\Musicas\\trilha_viagem.mp3"
+      : "Ex.: D:\\Videos\\Viagem\\clip01.mp4";
+    document.querySelector(".modal-tabs").classList.toggle("hidden", isAudio);
+    $("mtab-browse").classList.remove("hidden");
+    $("mtab-upload").classList.add("hidden");
     $("modal-new-project").classList.remove("hidden");
     loadFsBrowser("");
   }
@@ -1218,7 +1667,8 @@
 
   async function loadFsBrowser(path) {
     try {
-      const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}`);
+      const kind = state.fsBrowseKind || "video";
+      const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}&kind=${encodeURIComponent(kind)}`);
       state.fsCurrentPath = data.current_path;
       state.fsParentPath = data.parent_path;
 
@@ -1238,9 +1688,10 @@
 
       const entries = $("fs-entries");
       entries.innerHTML = "";
+      const fileList = data.files || data.videos || [];
 
-      if (!data.directories.length && !data.videos.length) {
-        entries.innerHTML = `<div class="empty-hint" style="padding:14px">Nenhuma pasta ou vídeo encontrado aqui.</div>`;
+      if (!data.directories.length && !fileList.length) {
+        entries.innerHTML = `<div class="empty-hint" style="padding:14px">Nenhuma pasta ou ${kind === "audio" ? "áudio" : "vídeo"} encontrado aqui.</div>`;
         return;
       }
 
@@ -1253,19 +1704,45 @@
         entries.appendChild(row);
       });
 
-      data.videos.forEach((v) => {
+      fileList.forEach((v) => {
         const row = document.createElement("button");
         row.type = "button";
         row.className = "fs-row video";
-        row.innerHTML = `<span class="fs-name">🎬 ${escapeHtml(v.name)}</span><span class="mono small muted">${fmtBytes(v.size_bytes)}</span>`;
+        const icon = kind === "audio" ? "🎵" : "🎬";
+        row.innerHTML = `<span class="fs-name">${icon} ${escapeHtml(v.name)}</span><span class="mono small muted">${fmtBytes(v.size_bytes)}</span>`;
         row.addEventListener("click", () => {
           $("input-local-path").value = v.path;
-          createLocalProject(v.path);
+          if (kind === "audio") {
+            addLocalAudioFromPath(v.path);
+          } else {
+            createLocalProject(v.path);
+          }
         });
         entries.appendChild(row);
       });
     } catch (err) {
       toast(err.message, "error");
+    }
+  }
+
+  async function addLocalAudioFromPath(audioPath) {
+    if (!audioPath || !audioPath.trim()) return;
+    try {
+      $("btn-open-local-path").disabled = true;
+      const res = await api("/api/music/local", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audio_path: audioPath.trim() }),
+      });
+      closeNewProjectModal();
+      state.selectedMusic = res.track;
+      await loadMusicCatalog();
+      renderSelectedTrackBox();
+      toast(`Música "${res.track.title}" selecionada do PC!`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("btn-open-local-path").disabled = false;
     }
   }
 
@@ -1332,8 +1809,8 @@
     });
 
     // Modals
-    $("btn-new-project").addEventListener("click", openNewProjectModal);
-    $("btn-empty-new").addEventListener("click", openNewProjectModal);
+    $("btn-new-project").addEventListener("click", () => openNewProjectModal("video"));
+    $("btn-empty-new").addEventListener("click", () => openNewProjectModal("video"));
     $("btn-close-modal").addEventListener("click", closeNewProjectModal);
     $("modal-new-project").addEventListener("click", (e) => {
       if (e.target.id === "modal-new-project") closeNewProjectModal();
@@ -1352,7 +1829,12 @@
       if (state.fsParentPath) loadFsBrowser(state.fsParentPath);
     });
     $("btn-open-local-path").addEventListener("click", () => {
-      createLocalProject($("input-local-path").value);
+      const val = $("input-local-path").value;
+      if (state.fsBrowseKind === "audio") {
+        addLocalAudioFromPath(val);
+      } else {
+        createLocalProject(val);
+      }
     });
     $("upload-form").addEventListener("submit", submitUpload);
 
@@ -1534,6 +2016,55 @@
     updateFlow2Visibility();
 
     $("flow2-form").addEventListener("submit", submitFlow2);
+    $("btn-f2-goto-soundtrack").addEventListener("click", () => switchTab("soundtrack"));
+
+    // Stage 5: Soundtrack / Music Library interactions
+    document.querySelectorAll(".music-tab").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.musicTab;
+        document.querySelectorAll(".music-tab").forEach((b) => b.classList.toggle("active", b === btn));
+        ["curated", "search", "url", "local"].forEach((k) => {
+          $(`music-pane-${k}`).classList.toggle("hidden", k !== target);
+        });
+      });
+    });
+
+    $("music-search-form").addEventListener("submit", submitMusicSearch);
+    $("music-url-form").addEventListener("submit", submitMusicUrl);
+    $("btn-browse-local-audio").addEventListener("click", () => openNewProjectModal("audio"));
+    $("input-music-upload").addEventListener("change", handleMusicUpload);
+
+    $("st-target-video").addEventListener("change", (e) => {
+      state.selectedTargetVideoPath = e.target.value || "";
+    });
+
+    const updateSoundtrackMixVisibility = (ev = null) => {
+      const mixMode = document.querySelector('input[name="st_mix_mode"]:checked')?.value || "mix";
+      const isReplace = mixMode === "replace";
+      $("st-orig-vol-wrap").classList.toggle("hidden", isReplace);
+      $("st-fade-orig-wrap").classList.toggle("hidden", isReplace);
+      if (ev?.target?.name === "st_mix_mode") {
+        const musicVol = $("st-music-vol");
+        const cur = parseFloat(musicVol.value) || 35;
+        if (isReplace && cur <= 45) {
+          musicVol.value = "100";
+          $("st-music-vol-val").textContent = "100";
+        } else if (!isReplace && cur >= 95) {
+          musicVol.value = "35";
+          $("st-music-vol-val").textContent = "35";
+        }
+      }
+    };
+    document.querySelectorAll('input[name="st_mix_mode"]').forEach((r) =>
+      r.addEventListener("change", updateSoundtrackMixVisibility)
+    );
+    updateSoundtrackMixVisibility();
+
+    $("st-music-vol").addEventListener("input", (e) => ($("st-music-vol-val").textContent = e.target.value));
+    $("st-orig-vol").addEventListener("input", (e) => ($("st-orig-vol-val").textContent = e.target.value));
+    $("st-fade-in").addEventListener("input", (e) => ($("st-fade-in-val").textContent = Number(e.target.value).toFixed(1)));
+    $("st-fade-out").addEventListener("input", (e) => ($("st-fade-out-val").textContent = Number(e.target.value).toFixed(1)));
+    $("soundtrack-form").addEventListener("submit", submitSoundtrack);
   }
 
   // ---------- Boot ----------

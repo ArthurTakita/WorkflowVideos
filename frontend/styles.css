@@ -1585,6 +1585,189 @@ h1, h2, h3, h4, p {
   opacity: 0.45;
 }
 
+/* Stage 5: Soundtrack & Music Library */
+.panel-grid-soundtrack {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(340px, 0.98fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.music-preview-bar {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.music-preview-bar audio {
+  width: 100%;
+  height: 36px;
+}
+
+.music-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+}
+
+.music-tab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.music-tab:hover {
+  color: var(--text-primary);
+}
+
+.music-tab.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.music-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 460px;
+  overflow-y: auto;
+}
+
+.music-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  transition: border-color 0.14s ease;
+}
+
+.music-row:hover {
+  border-color: var(--border-strong);
+}
+
+.music-row.active {
+  border-color: rgba(245, 158, 11, 0.72);
+  background: rgba(245, 158, 11, 0.06);
+}
+
+.music-row-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.music-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.music-row-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.music-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.music-search-bar {
+  display: grid;
+  grid-template-columns: 205px minmax(0, 1fr) auto;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.music-search-bar select,
+.music-search-bar input {
+  background: var(--bg-base);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+}
+
+.local-music-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.upload-label-btn {
+  cursor: pointer;
+}
+
+.selected-track-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-base);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.selected-track-box.has-track {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.06);
+}
+
+.repos-grid {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.repo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  border: 1px solid var(--border-subtle);
+  text-decoration: none;
+  color: inherit;
+}
+
+.repo-card:hover {
+  border-color: var(--accent);
+}
+
 /* Responsive */
 @media (max-width: 1080px) {
   .workspace-grid {
@@ -1597,7 +1780,8 @@ h1, h2, h3, h4, p {
   .curate-top-grid,
   .panel-grid-2,
   .panel-grid-subtitles,
-  .panel-grid-flow2 {
+  .panel-grid-flow2,
+  .panel-grid-soundtrack {
     grid-template-columns: 1fr;
   }
 }
@@ -1609,7 +1793,9 @@ h1, h2, h3, h4, p {
   .radio-cards,
   .radio-cards-3,
   .field-row-2,
-  .advanced-grid {
+  .advanced-grid,
+  .music-search-bar,
+  .repos-grid {
     grid-template-columns: 1fr;
   }
   .transcript-row {

@@ -47,6 +47,10 @@
           <span>Fluxo 2 · Montar</span>
           <span id="badge-selected-count" class="tab-count accent hidden">0</span>
         </button>
+        <button id="tab-soundtrack" class="step-tab" data-tab="soundtrack" type="button">
+          <span class="step-num">5</span>
+          <span>Trilha Sonora</span>
+        </button>
       </nav>
 
       <div class="system-pills" id="system-status-bar">
@@ -526,11 +530,201 @@
                 </div>
 
                 <div class="surface-box">
-                  <div class="box-header">
-                    <h3>Exportações geradas</h3>
+                  <div class="box-header row-between">
+                    <div>
+                      <h3>Exportações geradas</h3>
+                    </div>
+                    <button id="btn-f2-goto-soundtrack" class="btn btn-secondary btn-sm" type="button">Etapa 5 · Trilha Sonora →</button>
                   </div>
                   <div id="exports-history" class="exports-history">
                     <div class="empty-hint">Nenhuma exportação gerada neste projeto ainda.</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- ==================== PANEL 5: SOUNDTRACK / MUSIC ==================== -->
+          <section id="panel-soundtrack" class="stage-panel hidden">
+            <div class="panel-grid-soundtrack">
+              <!-- Left: Music Picker (Suggestions / Online Search / URL / Local) -->
+              <div class="surface-box">
+                <div class="box-header">
+                  <h3>Escolher Trilha Sonora (Sem Copyright)</h3>
+                  <p class="muted">Escolha uma sugestão recomendada, busque em repositórios abertos, cole uma URL ou adicione do seu computador.</p>
+                </div>
+
+                <!-- Built-in Audio Preview Player -->
+                <div id="music-preview-bar" class="music-preview-bar hidden">
+                  <div class="row-between small">
+                    <strong id="music-preview-title">Preview</strong>
+                    <span id="music-preview-license" class="muted mono"></span>
+                  </div>
+                  <audio id="music-preview-audio" controls preload="none"></audio>
+                </div>
+
+                <!-- Source Sub-Tabs -->
+                <div class="music-tabs" role="tablist">
+                  <button class="music-tab active" data-music-tab="curated" type="button">Sugestões</button>
+                  <button class="music-tab" data-music-tab="search" type="button">Repositórios Online</button>
+                  <button class="music-tab" data-music-tab="url" type="button">Link da Internet</button>
+                  <button class="music-tab" data-music-tab="local" type="button">Meu PC / Biblioteca (<span id="local-music-count">0</span>)</button>
+                </div>
+
+                <!-- Sub-tab 1: Curated No-Copyright Suggestions -->
+                <div id="music-pane-curated" class="music-pane">
+                  <div class="row-between small" style="margin-bottom:8px">
+                    <span id="curated-style-hint" class="muted">Trilhas royalty-free selecionadas para o estilo do vídeo.</span>
+                  </div>
+                  <div id="curated-music-list" class="music-list"></div>
+
+                  <details class="advanced-box" style="margin-top:12px">
+                    <summary>Mais sites gratuitos de músicas sem copyright</summary>
+                    <div id="external-repos-list" class="repos-grid"></div>
+                  </details>
+                </div>
+
+                <!-- Sub-tab 2: Search Online Repositories (Incompetech + Internet Archive) -->
+                <div id="music-pane-search" class="music-pane hidden">
+                  <form id="music-search-form" class="music-search-bar" novalidate>
+                    <select id="music-search-source" aria-label="Repositório">
+                      <option value="incompetech" selected>Incompetech · Kevin MacLeod (CC BY 4.0)</option>
+                      <option value="archive">Internet Archive (CC0 / Royalty-Free)</option>
+                    </select>
+                    <input id="music-search-query" type="text" placeholder="Ex.: upbeat, acoustic, lofi, synthwave, rock, piano..." />
+                    <button id="btn-music-search" class="btn btn-primary btn-sm" type="submit">Buscar</button>
+                  </form>
+                  <div id="music-search-results" class="music-list">
+                    <div class="empty-hint">Digite um estilo ou clima (em inglês funciona melhor, ex.: <code>upbeat</code>, <code>calm</code>, <code>action</code>) e clique em <strong>Buscar</strong>.</div>
+                  </div>
+                </div>
+
+                <!-- Sub-tab 3: Direct Internet URL -->
+                <div id="music-pane-url" class="music-pane hidden">
+                  <form id="music-url-form" class="form-stack" novalidate>
+                    <div class="field">
+                      <label for="music-url-input">URL direta do áudio (.mp3, .wav, .ogg, .m4a) ou página archive.org/details/...</label>
+                      <input id="music-url-input" type="text" placeholder="Ex.: https://incompetech.com/music/royalty-free/mp3-royaltyfree/Carefree.mp3" />
+                    </div>
+                    <div class="field">
+                      <label for="music-url-title">Nome da trilha (opcional)</label>
+                      <input id="music-url-title" type="text" placeholder="Ex.: Trilha Viagem Praia" />
+                    </div>
+                    <button id="btn-music-url-download" class="btn btn-primary" type="submit">Baixar para Biblioteca e Selecionar</button>
+                  </form>
+                </div>
+
+                <!-- Sub-tab 4: Local PC & Saved Library -->
+                <div id="music-pane-local" class="music-pane hidden">
+                  <div class="local-music-actions">
+                    <button id="btn-browse-local-audio" class="btn btn-secondary btn-sm" type="button">Explorar música no PC (sem copiar)</button>
+                    <label class="btn btn-primary btn-sm upload-label-btn">
+                      <span>+ Enviar arquivo (.mp3/.wav)</span>
+                      <input id="input-music-upload" type="file" accept="audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac" hidden />
+                    </label>
+                  </div>
+                  <div id="local-music-list" class="music-list">
+                    <div class="empty-hint">Nenhuma música na biblioteca local ainda. Baixe uma sugestão ou envie um arquivo do PC.</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right: Mix & Fade In / Fade Out Settings -->
+              <div class="flow2-right-col">
+                <div class="surface-box">
+                  <div class="box-header">
+                    <h3>Mixagem, Volume &amp; Fade In / Fade Out</h3>
+                    <p class="muted">Mantém a qualidade original do vídeo e das legendas sem re-encodar o vídeo (<code>-c:v copy</code>).</p>
+                  </div>
+
+                  <form id="soundtrack-form" class="form-stack" novalidate>
+                    <div class="field">
+                      <label for="st-target-video">Vídeo que vai receber a trilha</label>
+                      <select id="st-target-video"></select>
+                    </div>
+
+                    <div id="st-selected-track-box" class="selected-track-box">
+                      <span class="muted small">Nenhuma trilha selecionada — escolha uma música na coluna ao lado.</span>
+                    </div>
+
+                    <div class="field">
+                      <label>Como misturar com o áudio do vídeo</label>
+                      <div class="radio-cards">
+                        <label class="radio-card">
+                          <input type="radio" name="st_mix_mode" value="mix" checked />
+                          <div>
+                            <strong>Misturar (Fundo musical)</strong>
+                            <span>Mantém falas/som original + música de fundo.</span>
+                          </div>
+                        </label>
+                        <label class="radio-card">
+                          <input type="radio" name="st_mix_mode" value="replace" />
+                          <div>
+                            <strong>Substituir áudio</strong>
+                            <span>Remove o áudio do vídeo e deixa só a música.</span>
+                          </div>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div class="field-row-2">
+                      <div class="field">
+                        <label for="st-music-vol">Volume da música (<span id="st-music-vol-val">35</span>%)</label>
+                        <input id="st-music-vol" type="range" min="0" max="150" step="5" value="35" />
+                      </div>
+                      <div class="field" id="st-orig-vol-wrap">
+                        <label for="st-orig-vol">Volume do vídeo original (<span id="st-orig-vol-val">100</span>%)</label>
+                        <input id="st-orig-vol" type="range" min="0" max="150" step="5" value="100" />
+                      </div>
+                    </div>
+
+                    <div class="field-row-2">
+                      <div class="field">
+                        <label for="st-fade-in">Fade In da música (<span id="st-fade-in-val">1.5</span>s)</label>
+                        <input id="st-fade-in" type="range" min="0" max="8" step="0.5" value="1.5" />
+                      </div>
+                      <div class="field">
+                        <label for="st-fade-out">Fade Out da música (<span id="st-fade-out-val">2.5</span>s)</label>
+                        <input id="st-fade-out" type="range" min="0" max="10" step="0.5" value="2.5" />
+                      </div>
+                    </div>
+
+                    <div class="field-row-2">
+                      <div class="field">
+                        <label for="st-music-start">Iniciar música a partir de (s)</label>
+                        <input id="st-music-start" type="number" step="1" min="0" max="3600" value="0" />
+                      </div>
+                      <div class="field">
+                        <label for="st-output-name">Nome do vídeo final</label>
+                        <input id="st-output-name" type="text" placeholder="Ex.: viagem_final_com_musica" />
+                      </div>
+                    </div>
+
+                    <div class="checkbox-stack">
+                      <label class="checkbox-row">
+                        <input id="st-loop-music" type="checkbox" checked />
+                        <span>Repetir música automaticamente (loop) se for mais curta que o vídeo</span>
+                      </label>
+                      <label class="checkbox-row" id="st-fade-orig-wrap">
+                        <input id="st-fade-orig-out" type="checkbox" />
+                        <span>Aplicar Fade Out também no áudio original ao final do vídeo</span>
+                      </label>
+                    </div>
+
+                    <div class="form-actions">
+                      <button id="btn-run-soundtrack" class="btn btn-primary btn-lg" type="submit">
+                        Etapa 5 — Aplicar Trilha Sonora ao Vídeo
+                      </button>
+                    </div>
+                  </form>
+                </div>
+
+                <div class="surface-box">
+                  <div class="box-header">
+                    <h3>Vídeos finalizados com trilha</h3>
+                  </div>
+                  <div id="soundtrack-history" class="exports-history">
+                    <div class="empty-hint">Nenhum vídeo com trilha gerado neste projeto ainda.</div>
                   </div>
                 </div>
               </div>
