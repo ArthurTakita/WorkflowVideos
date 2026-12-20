@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .ffmpeg_utils import extract_audio_pcm
 from .models import TranscribeRequest, TranscriptResult, TranscriptSegment
 from .storage import get_project, save_transcript, transcript_srt_path, utc_now_iso
 
@@ -246,17 +247,23 @@ def run_transcription(
     if not video_path.exists():
         raise FileNotFoundError(f"Vídeo original não encontrado: {video_path}")
 
-    emit(0.05, "Carregando Whisper", f"Preparando modelo local '{req.model_size}' (pode baixar na 1ª vez)...")
+    emit(0.05, "Extraindo áudio", "Decodificando faixa de áudio (16 kHz) via FFmpeg...")
+    audio_pcm = extract_audio_pcm(video_path, sample_rate=16000)
+    if audio_pcm.size == 0:
+        raise ValueError("Não foi possível extrair áudio válido deste vídeo.")
+
+    emit(0.10, "Carregando Whisper", f"Preparando modelo local '{req.model_size}' (pode baixar na 1ª vez)...")
     model, device_used = _load_whisper_model(req.model_size, req.device)
 
     lang_arg = None if req.language in ("", "auto") else req.language
-    duration = max(project.video.duration, 0.1)
+    duration = max(project.video.duration, audio_pcm.size / 16000.0, 0.1)
 
-    emit(0.14, "Transcrevendo áudio", f"Rodando em {device_used} ({'Automático' if not lang_arg else lang_arg})...")
+    emit(0.15, "Transcrevendo áudio", f"Rodando em {device_used} ({'Automático' if not lang_arg else lang_arg})...")
 
     def _execute_transcribe(mdl: Any) -> tuple[list[TranscriptSegment], str, float]:
+        # Pass pre-decoded float32 numpy array so faster-whisper skips PyAV (av.open metadata_errors bug on PyAV 16+)
         seg_iter, info = mdl.transcribe(
-            str(video_path),
+            audio_pcm,
             language=lang_arg,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400},

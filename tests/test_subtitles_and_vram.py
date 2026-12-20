@@ -146,8 +146,13 @@ def test_transcription_and_flow2_subtitles_e2e(tmp_path: Path, monkeypatch: pyte
     cfg_mod.ensure_workspace_dirs()
 
     # Fake faster-whisper model so test runs instantaneously without downloading weights
+    import numpy as np
+
     class _FakeWhisper:
-        def transcribe(self, path, language=None, **kwargs):
+        def transcribe(self, audio, language=None, **kwargs):
+            assert isinstance(audio, np.ndarray)
+            assert audio.dtype == np.float32
+            assert audio.size > 16000
             segs = [
                 SimpleNamespace(start=0.2, end=2.6, text="Primeiro trecho em português."),
                 SimpleNamespace(start=3.6, end=6.4, text="Segundo trecho com ação e música!"),
